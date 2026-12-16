@@ -151,3 +151,7 @@ The server is a single Node.js file with no dependencies, and the front end is p
 ## More documentation
 
 The detailed documentation, in Portuguese, covers every art style, the sending rhythm, long sessions, test scenarios and known limits: [docs/README.pt-BR.md](docs/README.pt-BR.md).
+
+## License
+
+[MIT](LICENSE). Free to use, modify and distribute.
