@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live Sketchnote</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=Caveat+Brush&family=Londrina+Shadow&family=Londrina+Solid:wght@400;900&family=Patrick+Hand&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="stage">
+    <svg id="board" class="board" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sketchnote of the conversation"></svg>
+
+
+    <div id="hint">
+      <p class="hint-big">Turn on the microphone and start talking</p>
+      <p class="hint-small">the ideas of the conversation turn into drawings here, while you talk</p>
+      <svg class="hint-arrow" viewBox="0 0 160 120" aria-hidden="true">
+        <path d="M150 8 C120 70 80 96 18 104" />
+        <path d="M40 90 L18 104 L42 114" />
+      </svg>
+    </div>
+  </main>
+
+  <footer id="bar">
+    <button id="mic" type="button" aria-pressed="false" aria-label="Turn microphone on" title="Turn the microphone on or off">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z" />
+        <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7" />
+      </svg>
+    </button>
+
+    <div id="live">
+      <div id="status" role="status">Getting ready…</div>
+      <div id="caption" aria-live="off"></div>
+    </div>
+
+
+    <div id="tools">
+      <select id="art" aria-label="Art style" title="Art style of the drawing"></select>
+      <button id="diag" type="button" aria-pressed="false" title="Measures the session (speech recognition, AI and painting times) and downloads a report">Diagnostics</button>
+      <button id="png" type="button" title="Download the sketchnote as an image">Save PNG</button>
+      <button id="clear" type="button" title="Erase the drawing and start a new one">Clear</button>
+    </div>
+  </footer>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Biblioteca de doodles · Sketchnote ao Vivo</title>
+  <link href="https://fonts.googleapis.com/css2?family=Patrick+Hand&display=swap" rel="stylesheet">
+  <style>
+    body { margin: 24px; background: #fdfcf8; color: #1c1b1a; font-family: 'Patrick Hand', 'Chalkboard SE', sans-serif; }
+    h1 { font-size: 26px; margin: 0 0 16px; }
+    #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 14px; }
+    figure { margin: 0; text-align: center; font-size: 15px; }
+    svg { width: 84px; height: 84px; --ink: #1c1b1a; --accent: #e39a00; }
+    path { fill: none; stroke: var(--ink); stroke-width: 3.1; stroke-linecap: round; stroke-linejoin: round; }
+    path.acc { stroke: var(--accent); }
+  </style>
+</head>
+<body>
+  <h1>Doodles que a IA pode escolher</h1>
+  <div id="grid"></div>
+  <svg width="0" height="0" style="position:absolute">
+    <filter id="wob" filterUnits="userSpaceOnUse" x="-12" y="-12" width="124" height="124">
+      <feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="7" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="3.2" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </svg>
+  <script type="module">
+    import { ICONS } from './js/icons.js';
+    const grid = document.getElementById('grid');
+    for (const [name, paths] of Object.entries(ICONS)) {
+      const fig = document.createElement('figure');
+      fig.innerHTML = `<svg viewBox="-6 -6 112 112"><g filter="url(#wob)">${paths.map((p) => (p[0] === '@' ? `<path class="acc" d="${p.slice(1)}"/>` : `<path d="${p}"/>`)).join('')}</g></svg><figcaption>${name}</figcaption>`;
+      grid.appendChild(fig);
+    }
+  </script>
+</body>
+</html>

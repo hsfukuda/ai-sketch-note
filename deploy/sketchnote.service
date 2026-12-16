@@ -1,0 +1,26 @@
+# Sketchnote ao Vivo como serviço do systemd (Oracle Linux).
+# Instalação: ver "Publicar numa VM" no README.
+[Unit]
+Description=Sketchnote ao Vivo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sketchnote
+Group=sketchnote
+WorkingDirectory=/opt/sketchnote
+# Configuração e segredos (chave do OCI GenAI, resumo da senha): só o root lê este arquivo.
+EnvironmentFile=/etc/sketchnote/env
+ExecStart=/usr/bin/node /opt/sketchnote/server.mjs
+Restart=on-failure
+RestartSec=3
+# Portas 80 e 443 sem rodar como root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

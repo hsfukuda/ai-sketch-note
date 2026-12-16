@@ -1,0 +1,13 @@
+{
+  "name": "ai-sketch-note",
+  "version": "1.0.0",
+  "description": "Sketchnote desenhado em tempo real a partir da conversa captada pelo microfone",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
