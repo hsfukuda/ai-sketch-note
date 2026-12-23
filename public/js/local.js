@@ -26,19 +26,25 @@ function pieces(chunk) {
 /** Cada trecho vira um desenho: detalhe da última cena ou, quando ela enche, uma cena nova. */
 export function localSketch(chunk, state) {
   const ops = [];
-  const last = state.scenes[state.scenes.length - 1];
-  let room = last ? 4 - last.details.length : 0;
+  const story = Array.isArray(state?.beats);
+  const last = (state?.scenes || state?.sections || []).at(-1);
+  let room = last ? 4 - (last.details || last.items || []).length : 0;
   for (const words of pieces(discussionContent(chunk))) {
     if (ops.length >= 3) break;
     const clean = words.map((w) => w.replace(/[.,;:!?()"“”]/g, ''));
     const keys = clean.filter((w) => w.length > 3 && !STOP.has(norm(w)));
-    if (keys.length < 2) continue;
+    if (!keys.length) continue;
     const text = clean.join(' ');
     const item = {
       icon: findIcon(text) || '',
       label: keys.slice(0, 2).map(cap).join(' '),
       value: /\d[\d.,]*\s?%|\d[\d.,]*\s?x\b/i.exec(text)?.[0] || '',
     };
+    if (story) { ops.push({ op: 'scene', ...item, label: words.join(' '), fact: true }); continue; }
+    if (/\p{N}|\b(não|no|not|nunca|never)\b/iu.test(text)) {
+      item.label = words.join(' ');
+      item.fact = true;
+    }
     // Sem "of", o detalhe vai para a cena mais recente (inclusive a criada neste trecho).
     if (room > 0) { ops.push({ op: 'detail', ...item }); room -= 1; }
     else { ops.push({ op: 'scene', ...item }); room = 3; }

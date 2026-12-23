@@ -954,7 +954,10 @@ function bodyScene(pen, X, s, fr) {
     X.add(x0 - 8, R + 8, x0 + hl.w + 10, y + 6);
   }
   // Anotações: só o que o desenho não consegue dizer (nomes e números).
-  const notes = (s.details || []).filter((d) => d.label || d.value).slice(-4);
+  const annotations = (s.details || []).filter((d) => d.label || d.value);
+  const facts = annotations.filter((d) => d.fact);
+  const spare = Math.max(0, 4 - facts.length);
+  const notes = spare ? [...facts, ...annotations.filter((d) => !d.fact).slice(-spare)] : facts;
   const lays = notes.map((d) => fit([d.value, d.label].filter(Boolean).join(' '), ST.label, 176));
   let ny = -lays.reduce((sum, l) => sum + l.h + 9, 0) / 2;
   const nx = R + 20;

@@ -5,7 +5,8 @@
 
 import { Pen, renderScene, renderPageTitle, renderFooter, PAGE_W, layoutText, ST, KIND_NAMES, COLOR_NAMES, STYLES, tint, useStyle, options } from './blocks.js';
 import * as H from './hand.js';
-import { findIcon } from './icons.js';
+import { findIcon, norm } from './icons.js';
+import { tailSegments } from './segments.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const M = 44; // margem da folha
@@ -44,8 +45,13 @@ const str = (v, max) => {
   return (sp > max * 0.5 ? cut.slice(0, sp) : t.slice(0, max)).replace(/[\s,;:.-]+$/, '');
 };
 const same = (a, b) => a.toLocaleLowerCase() === b.toLocaleLowerCase();
+const factText = (text) => norm(text).replace(/[^\p{L}\p{N}%+−-]+/gu, ' ').trim();
+const includesFact = (text, claim) => !claim || ` ${factText(text)} `.includes(` ${factText(claim)} `);
+const indicatesNegation = (text) => /\b(?:nao|nunca|jamais|sem|never|not|without|tampoco|no (?:es|son|fue|hay|se))\b/.test(factText(text));
+const isFact = (item) => item.fact === true || Boolean(item.value) || /\p{N}/u.test(item.label || '') || indicatesNegation(item.label);
 const MARKS = ['star', 'circle', 'alert', 'check', 'question', 'strike']; // marcas feitas por cima do que já existe
-const RELS = ['to', 'versus', 'same']; // seta, seta dupla (tensão) e linha (a mesma coisa)
+const RELS = ['to', 'cause', 'versus', 'same']; // setas direcionadas, tensão e equivalência
+const unionSources = (a = [], b = []) => [...new Set([...a, ...b])].slice(-24);
 const f = (n) => Math.round(n * 10) / 10;
 
 // O estilo do desenho fica dentro do próprio SVG para que o PNG exportado saia idêntico.
@@ -203,8 +209,9 @@ export class Board {
     svg.dataset.style = this.skin;
     this.sceneBusy = new Set(); // cenas cuja ilustração a IA está desenhando ou ajustando
     this.artist = null; // função (o que desenhar) -> promessa dos traços; definida pelo app
-    this.artQueue = [];
+    this.artQueue = new Map(); // último pedido em espera por figura
     this.artBusy = 0;
+    this.revision = 0;
     try { options.art = localStorage.getItem(ART_STORE) === '1'; } catch { options.art = false; }
     this._reset();
     // Se a janela mudar de tamanho de verdade, a folha é rediagramada do zero.
@@ -217,7 +224,8 @@ export class Board {
   }
 
   _reset() {
-    this.model = { title: '', subtitle: '', footer: '', scenes: new Map(), order: [], links: [] };
+    this.revision += 1;
+    this.model = { title: '', subtitle: '', footer: '', scenes: new Map(), order: [], links: [], segments: new Map() };
     this.footBox = { w: 0, h: 0 };
     this.cols = 0;
     this.Lf?.replaceChildren();
@@ -239,12 +247,13 @@ export class Board {
   /** Troca o estilo de arte e redesenha a folha inteira nele, sem animação. */
   setStyle(id) {
     if (!STYLES[id] || id === this.style) return;
+    this.revision += 1;
     this.style = id;
     useStyle(id);
     this.svg.dataset.style = this.skin;
     try { localStorage.setItem(STYLE_STORE, id); } catch { /* sem armazenamento */ }
-    this._redrawAll();
     this._askArt();
+    this._redrawAll();
     this._askScenes();
   }
 
@@ -312,14 +321,21 @@ export class Board {
       Promise.resolve(this.artist(want, extra)).catch(() => null).then((paths) => {
         if (this.model.scenes.get(s.id) !== s) return; // a folha foi limpa nesse meio tempo
         this.sceneBusy.delete(s.id);
+        if (this._sceneThing(s) !== want) {
+          this._askScenes();
+          return;
+        }
         if (Array.isArray(paths) && paths.length > 1) {
           s.sart = paths;
           s.sartShows = want;
           delete s.sartFail;
           this.save();
           if (this.illustrates || this.page) {
-            const snap = structuredClone(s);
-            this.q.push(() => this._upsert(snap));
+            this.q.push(() => {
+              if (!(this.illustrates || this.page) || this.model.scenes.get(s.id) !== s
+                  || s.sart !== paths || this._sceneThing(s) !== want) return 0;
+              return this._upsert(structuredClone(s));
+            });
             this._run();
           }
         } else {
@@ -356,15 +372,15 @@ export class Board {
   get art() { return options.art; }
 
   /** Quantas figuras a IA ainda está desenhando. */
-  get artPending() { return this.artBusy + this.artQueue.length + this.sceneBusy.size; }
+  get artPending() { return this.artBusy + this.artQueue.size + this.sceneBusy.size; }
 
   /** Liga ou desliga as figuras desenhadas do zero pela IA. */
   setArt(on) {
     options.art = Boolean(on);
     try { localStorage.setItem(ART_STORE, options.art ? '1' : '0'); } catch { /* sem armazenamento */ }
-    if (!options.art) this.artQueue = [];
-    this._redrawAll();
+    if (!options.art) this.artQueue.clear();
     this._askArt();
+    this._redrawAll();
     this.onchange?.();
   }
 
@@ -373,6 +389,7 @@ export class Board {
     const isScene = item === scene;
     if (isScene && scene.kind !== 'idea') return ''; // frase-chave e pergunta não têm figura
     if (item.icon === 'pie' && /%/.test(item.value)) return ''; // gráfico de pizza é desenhado pelo app
+    if (isScene && !this.page && item.pic) return item.pic;
     const what = item.label || item.icon;
     if (!what) return '';
     const hints = [];
@@ -390,29 +407,46 @@ export class Board {
     for (const scene of this.model.scenes.values()) {
       for (const item of [scene, ...scene.details]) {
         const thing = this._thing(item, scene);
-        if (!thing || item.artFor === thing) continue;
+        if ((item.artFor || '') === thing) continue;
         item.artFor = thing; // pedido (ou atendido) para este assunto: não pede de novo
         item.art = null;
-        this.artQueue.push({ sceneId: scene.id, itemId: item.id, thing });
+        if (thing) this.artQueue.set(item, { scene, item, thing });
+        else this.artQueue.delete(item);
       }
     }
     this._pumpArt();
   }
 
+  /** Confere a figura pelo objeto: limpar a folha pode fazer os mesmos IDs reaparecerem. */
+  _sceneForArt({ scene, item, thing }) {
+    if (item.artFor !== thing) return null;
+    let owner = scene;
+    if (item !== scene && !scene.details.includes(item)) {
+      const found = this._findDetail(item.id);
+      if (found?.detail !== item) return null;
+      owner = found.scene;
+    }
+    if (this.model.scenes.get(owner.id) !== owner || this._thing(item, owner) !== thing) return null;
+    return owner;
+  }
+
   _pumpArt() {
-    while (this.artBusy < ART_PARALLEL && this.artQueue.length) {
-      const job = this.artQueue.shift();
+    while (this.artBusy < ART_PARALLEL && this.artQueue.size) {
+      const [item, job] = this.artQueue.entries().next().value;
+      this.artQueue.delete(item);
+      if (item.art || !this._sceneForArt(job)) continue;
       this.artBusy += 1;
       Promise.resolve(this.artist(job.thing)).catch(() => null).then((paths) => {
         this.artBusy -= 1;
-        const scene = this.model.scenes.get(job.sceneId);
-        const item = scene && [scene, ...scene.details].find((x) => x.id === job.itemId);
-        if (item && item.artFor === job.thing && Array.isArray(paths) && paths.length) {
+        const scene = this._sceneForArt(job);
+        if (scene && !item.art && Array.isArray(paths) && paths.length) {
           item.art = paths;
           this.save();
-          if (options.art) {
-            const snap = structuredClone(scene);
-            this.q.push(() => this._upsert(snap));
+          if (options.art && !this.illustrates) {
+            this.q.push(() => {
+              if (!options.art || this.illustrates || this._sceneForArt(job) !== scene || item.art !== paths) return 0;
+              return this._upsert(structuredClone(scene));
+            });
             this._run();
           }
         }
@@ -448,7 +482,7 @@ export class Board {
         ...(m.order.length > recent.length ? { earlierBeats: m.order.length - recent.length } : {}),
         beats: recent.map((id, i) => {
           const s = m.scenes.get(id);
-          const out = { id: s.id, text: s.label, ...(s.link ? { link: s.link } : {}) };
+          const out = { id: s.id, text: s.label, ...(s.link ? { link: s.link } : {}), ...(isFact(s) ? { fact: true } : {}) };
           if (i >= recent.length - 3) { out.key = s.key || ''; out.pic = s.pic || ''; }
           return out;
         }),
@@ -462,9 +496,9 @@ export class Board {
         footer: m.footer,
         sections: m.order.map((id) => {
           const s = m.scenes.get(id);
-          const out = slim(s, ['icon', 'label', 'value', 'color', 'key', 'pic', 'mark']);
+          const out = slim(s, ['icon', 'label', 'value', 'color', 'key', 'pic', 'mark', 'fact']);
           out.kind = s.kind === 'idea' ? (s.ordered ? 'steps' : 'list') : s.kind;
-          out.items = s.details.map((d) => slim(d, ['icon', 'label', 'value', 'key', 'mark']));
+          out.items = s.details.map((d) => slim(d, ['icon', 'label', 'value', 'key', 'mark', 'fact']));
           if (s.details.length >= 6) out.full = true;
           return out;
         }),
@@ -475,9 +509,9 @@ export class Board {
       title: m.title,
       scenes: m.order.map((id) => {
         const s = m.scenes.get(id);
-        const out = slim(s, this.illustrates ? ['icon', 'label', 'value', 'link', 'color', 'ordered', 'pic', 'mark'] : ['icon', 'label', 'value', 'link', 'color', 'ordered', 'mark']);
+        const out = slim(s, ['icon', 'label', 'value', 'link', 'color', 'ordered', 'pic', 'mark', 'fact']);
         if (s.kind !== 'idea') out.kind = s.kind;
-        out.details = s.details.map((d) => slim(d, ['icon', 'label', 'value', 'mark']));
+        out.details = s.details.map((d) => slim(d, ['icon', 'label', 'value', 'mark', 'fact']));
         if (s.details.length >= 4) out.full = true; // a IA deve abrir outra cena
         return out;
       }),
@@ -488,7 +522,7 @@ export class Board {
   // ---------------------------------------------------------------- operações
 
   /** Recebe { title, ops } e agenda o desenho. */
-  enqueue(resp) {
+  enqueue(resp, onFirstScene, segments = []) {
     const m = this.model;
     const title = str(resp?.title, 60);
     const subtitle = str(resp?.subtitle, 70);
@@ -500,6 +534,8 @@ export class Board {
       this.q.push(() => this._title(shown));
     }
     const footer = str(resp?.footer, 90);
+    const ops = Array.isArray(resp?.ops) ? resp.ops : [];
+    if (title || newSub || (this.page && footer) || ops.length) this.revision += 1;
     if (this.page && footer && footer !== m.footer) {
       m.footer = footer;
       this.q.push(() => this._footer());
@@ -507,15 +543,34 @@ export class Board {
     // Várias operações sobre a mesma cena viram um único redesenho.
     this.touched = new Set();
     this.refs = {}; // nomes provisórios que a IA dá a itens novos, para ligá-los na mesma resposta
-    for (const op of Array.isArray(resp?.ops) ? resp.ops : []) {
-      try { this._apply(op); } catch (e) { console.warn('operação ignorada', op, e); }
+    const evidence = tailSegments(segments);
+    const confirmed = new Set(evidence.map(({ id }) => id));
+    m.segments ||= new Map();
+    for (const segment of evidence) {
+      const saved = m.segments.get(segment.id);
+      if (!saved || saved.text.length < segment.text.length) m.segments.set(segment.id, segment);
+    }
+    const cite = (item) => {
+      const cited = Array.isArray(item?.sources) ? item.sources.filter((id) => confirmed.has(id)) : [];
+      return { ...item, sources: cited.length ? unionSources(cited) : [...confirmed] };
+    };
+    for (const op of ops) {
+      if (!op || typeof op !== 'object') continue;
+      const sourced = cite(op);
+      for (const key of ['details', 'items']) if (Array.isArray(op[key])) sourced[key] = op[key].map(cite);
+      try { this._apply(sourced); } catch (e) { console.warn('operação ignorada', op, e); }
     }
     this._askArt();
     this._askScenes();
     for (const id of this.touched) {
       if (!m.scenes.has(id)) continue;
       const snap = structuredClone(m.scenes.get(id));
-      this.q.push(() => this._upsert(snap));
+      this.q.push(() => {
+        const duration = this._upsert(snap);
+        onFirstScene?.(id);
+        onFirstScene = null;
+        return duration;
+      });
     }
     this.save();
     this._run();
@@ -532,18 +587,48 @@ export class Board {
 
   _merge(o, op, isScene) {
     const page = Boolean(this.page);
-    const before = { value: o.value, key: o.key, label: o.label };
+    const corrected = op.fix === true;
+    const before = { value: o.value, key: o.key, label: o.label, icon: o.icon, mark: o.mark, sources: o.sources };
+    const maxLabel = !isScene && (op.fact === true || o.fact)
+      ? Math.max(this._max(true), this._max(false)) : this._max(isScene);
+    let label = typeof op.label === 'string' ? str(op.label, maxLabel) : o.label;
+    let value = op.value === undefined ? o.value : str(op.value, 12);
+    const losesLabel = !includesFact(label, o.label);
+    const losesValue = !includesFact(value, o.value) && !includesFact(label, o.value);
+    if (!corrected && isFact(o) && (losesLabel || losesValue)) {
+      const nextKind = op.kind || o.kind;
+      const showsDetails = isScene && !this.story && !['quote', 'question', 'formula', 'versus'].includes(nextKind);
+      if (showsDetails) {
+        // A legenda pode evoluir. A afirmação anterior ganha seu próprio ID na folha.
+        this._addDetail(o, { ...before, fact: true, ...(o.mark === 'strike' ? { mark: 'strike' } : {}) });
+        delete o.fact;
+        delete o.sources;
+      } else {
+        // Detalhes e quadros narrativos mantêm a afirmação que já ocupava esse ID.
+        if (losesLabel) {
+          const combined = `${o.label} · ${label}`;
+          label = isScene && label && combined.length <= maxLabel ? combined : o.label;
+        }
+        if (losesValue) value = o.value;
+      }
+    }
+    if (op.fact === true) o.fact = true;
     if (op.mark !== undefined) o.mark = MARKS.includes(op.mark) ? op.mark : '';
-    if (typeof op.label === 'string') o.label = str(op.label, this._max(isScene));
+    o.label = label;
     if (typeof op.key === 'string') o.key = str(op.key, 50);
     const icon = str(op.icon, 30).toLowerCase();
     if (icon) { o.icon = icon; o.draw = null; }
     if (Array.isArray(op.draw) && !icon) o.draw = op.draw.filter((d) => typeof d === 'string').slice(0, 8);
-    if (op.value !== undefined) o.value = str(op.value, 12);
+    o.value = value;
+    const changed = o.label !== before.label || o.value !== before.value;
+    const changedStatus = (o.mark === 'strike') !== (before.mark === 'strike');
+    if (op.sources?.length && (changed || changedStatus || !o.sources?.length)) {
+      o.sources = unionSources(corrected && changed ? [] : o.sources, op.sources);
+    }
     // O número que já está escrito na frase não é repetido em destaque.
     const low = (t) => String(t || '').toLocaleLowerCase();
     if (page && !isScene && o.value && low(o.label).includes(low(o.value))) o.value = '';
-    if (op.fix) {
+    if (corrected) {
       // Correção: o que valia antes continua na folha, riscado, ao lado do novo. Só vale
       // quando o conteúdo antigo realmente saiu (não é apenas a mesma coisa reescrita).
       const now = `${low(o.label)} ${low(o.value)}`;
@@ -551,14 +636,16 @@ export class Board {
       if (gone(before.value)) o.was = before.value;
       else if (gone(before.key) && /\d/.test(before.key)) o.was = before.key; // só números: palavra solta não explica nada
       else if (gone(before.label) && before.label.length <= 26) o.was = before.label;
+      if (changed && o.was && before.sources?.length) o.wasSources = before.sources;
     }
     if (!isScene) {
       // Uma palavra que só repete o que o desenho já mostra não é escrita.
-      if (!page && o.label && !/\s/.test(o.label) && o.icon && findIcon(o.label) === o.icon) o.label = '';
+      if (!page && !o.fact && o.label && !/\s/.test(o.label) && o.icon && findIcon(o.label) === o.icon) o.label = '';
       return;
     }
     if (COLOR_NAMES.includes(op.color)) o.color = op.color;
-    if (typeof op.pic === 'string' && op.pic.trim()) o.pic = str(op.pic, 140);
+    if (typeof op.pic === 'string') o.pic = str(op.pic, 140);
+    else if (corrected && (o.label !== before.label || o.value !== before.value || o.icon !== before.icon)) delete o.pic;
     if (op.link !== undefined) o.link = str(op.link, 22);
     if (KIND_NAMES.includes(op.kind)) o.kind = op.kind;
     if (typeof op.ordered === 'boolean') o.ordered = op.ordered;
@@ -566,11 +653,13 @@ export class Board {
 
   _addDetail(scene, d) {
     const value = str(d?.value, 12), icon = str(d?.icon, 30).toLowerCase();
-    let label = str(d?.label, this._max(false));
-    if (!this.page && label && !/\s/.test(label) && icon && findIcon(label) === icon) label = ''; // o desenho já diz
+    const maxLabel = d?.fact === true ? Math.max(this._max(true), this._max(false)) : this._max(false);
+    let label = str(d?.label, maxLabel);
+    if (!this.page && d?.fact !== true && label && !/\s/.test(label) && icon && findIcon(label) === icon) label = ''; // o desenho já diz
     if (!label && !value && !icon && !Array.isArray(d?.draw)) return null;
     // O mesmo nome (ou, sem nome, o mesmo desenho) não entra duas vezes na cena.
-    const dup = scene.details.find((x) => (label ? same(x.label, label) : !x.label && icon && x.icon === icon));
+    const dup = scene.details.find((x) => (label ? same(x.label, label) : !x.label && icon && x.icon === icon)
+      && (!x.value || !value || same(x.value, value) || d?.fix === true));
     const ref = str(d?.ref, 24);
     if (dup) { this._merge(dup, d, false); if (ref) this.refs[ref] = dup.id; return dup; }
     const det = { id: `d${++this.nd}`, icon: '', draw: null, label: '', value: '' };
@@ -579,11 +668,15 @@ export class Board {
     scene.details.push(det);
     this._place1(scene, det, d?.pos);
     if (scene.details.length > MAX_DETAILS + (this.page ? 1 : 0)) {
-      // Sai o mais antigo que não carrega número, marca nem correção.
-      const out = scene.details.find((x) => x !== det && !x.mark && !x.value && !x.was)
-        || scene.details.find((x) => x !== det && !x.mark) || scene.details[0];
-      scene.details.splice(scene.details.indexOf(out), 1);
-      this._relink(out.id, '');
+      // O limite de apresentação cede quando todos os detalhes carregam fatos.
+      const removable = scene.details.filter((x) => !isFact(x));
+      const out = removable.find((x) => x !== det && !x.mark && !x.was)
+        || removable.find((x) => x !== det && !x.mark) || removable[0];
+      if (out) {
+        scene.details.splice(scene.details.indexOf(out), 1);
+        this._relink(out.id, '');
+        if (out === det) return null;
+      }
     }
     return det;
   }
@@ -685,7 +778,9 @@ export class Board {
       let s = m.scenes.get(id);
       // "from": um item que virou assunto próprio é promovido a cena (e sai de onde estava).
       const origin = this._findDetail(str(op.from, 24));
-      if (origin && !s) op = { label: origin.detail.label, icon: origin.detail.icon, value: origin.detail.value || undefined, ...op };
+      if (origin && !s) op = { label: origin.detail.label, icon: origin.detail.icon,
+        value: origin.detail.value || undefined, fact: isFact(origin.detail), ...op,
+        sources: unionSources(origin.detail.sources, op.sources) };
       if (!s) {
         if (!str(op.label, 46) && !str(op.icon, 30)) return;
         let sid = id && !this._findDetail(id) ? id : '';
@@ -742,10 +837,12 @@ export class Board {
       this._place1(dest || found.scene, found.detail, op.pos);
       this._oneStar(dest || found.scene, found.detail);
     } else if (kind === 'remove') {
-      if (m.scenes.has(id)) this._dropScene(id);
-      else {
+      const s = m.scenes.get(id);
+      if (s) {
+        if (op.fix === true || (!isFact(s) && !s.details.some(isFact))) this._dropScene(id);
+      } else {
         const found = this._findDetail(id);
-        if (!found) return;
+        if (!found || (isFact(found.detail) && op.fix !== true)) return;
         found.scene.details.splice(found.i, 1);
         this._relink(id, '');
         this.touched.add(found.scene.id);
@@ -758,6 +855,7 @@ export class Board {
         for (const other of ids.slice(1)) {
           const o = m.scenes.get(other);
           if (o && o !== keep) {
+            if (isFact(o) && (!same(keep.label, o.label) || keep.value !== o.value)) this._addDetail(keep, { ...o, fact: true });
             for (const d of [...o.details]) this._moveDetail({ scene: o, detail: d }, keep);
             this._dropScene(other, keep.id);
           } else {
@@ -774,6 +872,9 @@ export class Board {
       for (const other of ids.slice(1)) {
         const found = this._findDetail(other);
         if (!found || found.detail === first.detail) continue;
+        if (isFact(found.detail) && (!same(first.detail.label, found.detail.label) || first.detail.value !== found.detail.value)) continue;
+        if (found.detail.fact) first.detail.fact = true;
+        if (found.detail.sources?.length) first.detail.sources = unionSources(first.detail.sources, found.detail.sources);
         if (!first.detail.value && found.detail.value) first.detail.value = found.detail.value;
         if (!first.detail.icon && found.detail.icon) first.detail.icon = found.detail.icon;
         found.scene.details.splice(found.scene.details.indexOf(found.detail), 1);
@@ -793,10 +894,14 @@ export class Board {
       };
       const from = end(str(op.from, 24)), to = end(str(op.to, 24));
       if (!from || !to || from === to) return;
+      const rel = op.rel ?? 'to';
+      if (rel !== 'none' && !RELS.includes(rel)) return;
       const old = m.links.find((l) => (l.from === from && l.to === to) || (l.from === to && l.to === from));
-      if (op.rel === 'none') m.links = m.links.filter((l) => l !== old);
+      if (old?.rel === 'cause' && (rel !== 'cause' || old.from !== from) && op.fix !== true) return;
+      if (rel === 'none') m.links = m.links.filter((l) => l !== old);
       else {
-        const link = { from, to, rel: RELS.includes(op.rel) ? op.rel : 'to', label: str(op.label, 18) };
+        const link = { from, to, rel, label: str(op.label, 18),
+          sources: unionSources(op.fix === true ? [] : old?.sources, op.sources) };
         if (old) { this.drawn.delete(`${old.from}~${old.to}`); Object.assign(old, link); } else m.links.push(link);
       }
       this.q.push(() => { this._arrowsSoon(false); return 0.7; });
@@ -1273,13 +1378,31 @@ export class Board {
 
   // ------------------------------------------------------------- persistência
 
+  factSources() {
+    const m = this.model;
+    const expand = (ids) => (ids || []).map((id) => m.segments?.get(id)).filter(Boolean);
+    const items = m.order.flatMap((id) => {
+      const scene = m.scenes.get(id);
+      return [scene, ...scene.details];
+    });
+    return [...items, ...m.links].filter((item) => item.sources?.length || item.wasSources?.length).map((item) => ({
+      id: item.id || `${item.from} → ${item.to}`,
+      label: item.label || '', value: item.value || '', sources: expand(item.sources),
+      ...(item.rel ? { relation: item.rel } : {}),
+      ...(item.was ? { previousValue: item.was, previousSources: expand(item.wasSources) } : {}),
+    }));
+  }
+
   save() {
     const m = this.model;
+    const used = new Set(this.factSources().flatMap((item) => [...item.sources, ...(item.previousSources || [])].map((s) => s.id)));
+    if (m.segments) for (const id of m.segments.keys()) if (!used.has(id)) m.segments.delete(id);
     try {
       localStorage.setItem(STORE, JSON.stringify({
         title: m.title, subtitle: m.subtitle, footer: m.footer, ns: this.ns, nd: this.nd,
         scenes: m.order.map((id) => m.scenes.get(id)),
         links: m.links,
+        segments: [...(m.segments?.values() || [])],
       }));
     } catch { /* armazenamento indisponível: segue sem salvar */ }
   }
@@ -1293,6 +1416,10 @@ export class Board {
     m.title = str(saved.title, 60);
     m.subtitle = str(saved.subtitle, 70);
     m.footer = str(saved.footer, 90);
+    for (const segment of Array.isArray(saved.segments) ? saved.segments : []) {
+      const [valid] = tailSegments([segment], 2500);
+      if (valid) m.segments.set(valid.id, valid);
+    }
     this.ns = Number(saved.ns) || 0;
     this.nd = Number(saved.nd) || 0;
     for (const s of saved.scenes) {
@@ -1317,7 +1444,7 @@ export class Board {
 
   clear() {
     clearTimeout(this.arrowTimer);
-    this.artQueue = [];
+    this.artQueue.clear();
     this._reset();
     try { localStorage.removeItem(STORE); } catch { /* sem armazenamento */ }
     this.layout();

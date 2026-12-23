@@ -132,6 +132,15 @@ export class Listener {
     later(() => { if (!rec.ended) { try { rec.abort(); } catch { /* já parado */ } } }, 800);
   }
 
+  discardPending() {
+    const rec = this.rec;
+    this.rec = null;
+    this.chunker.reset();
+    this.onInterim('');
+    if (rec && !rec.ended) { try { rec.abort(); } catch { /* já parado */ } }
+    if (this.want) later(() => { if (this.want && !this.rec) this._boot(); }, 150);
+  }
+
   setLang(lang) {
     this.lang = lang;
     if (this.want) { try { this.rec?.stop(); } catch { /* religa no onend */ } }
@@ -162,9 +171,13 @@ export class Listener {
       }
     }, 400);
 
-    rec.onstart = () => { since = Date.now(); this.diag.starts += 1; this._t('início'); this.onState(true); };
+    rec.onstart = () => {
+      if (this.rec !== rec) return;
+      since = Date.now(); this.diag.starts += 1; this._t('início'); this.onState(true);
+    };
 
     rec.onresult = (e) => {
+      if (this.rec !== rec) return;
       this.fails = 0;
       got = true;
       this.quick = 0;
@@ -190,6 +203,7 @@ export class Listener {
     };
 
     rec.onerror = (e) => {
+      if (this.rec !== rec) return;
       if (!(stuck && e.error === 'aborted')) this.diag.lastError = e.error || 'erro';
       this._t('erro', e.error || '');
       if (e.error === 'no-speech' || e.error === 'aborted') return;
@@ -219,7 +233,7 @@ export class Listener {
       // liberou a anterior: a religação espera cada vez um pouco mais, em vez de girar em falso.
       this.quick = !got && Date.now() - since < 1500 ? this.quick + 1 : 0;
       if (this.quick === 4) this.onInfo?.(`listening keeps restarting without hearing anything (${this.diag.lastError || 'no error'})`);
-      later(() => this.want && this._boot(), stuck ? 150 : Math.min(250 * 2 ** this.quick, 3000));
+      later(() => { if (this.want && this.rec === rec) this._boot(); }, stuck ? 150 : Math.min(250 * 2 ** this.quick, 3000));
     };
 
     try { rec.start(); } catch (err) { this.want = false; this.onError(String(err.message || err)); }

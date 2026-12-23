@@ -1,21 +1,29 @@
 // AudioWorklet: corta a fala em trechos curtos e mantém um pouco do áudio antes da voz.
 const PRE_ROLL = Math.round(sampleRate * 0.24);
 const PAUSE = Math.round(sampleRate * 0.42);
-const MAX_SAMPLES = Math.round(sampleRate * 5.8);
 const MIN_VOICE = Math.round(sampleRate * 0.12);
 
 class AudioCapture extends AudioWorkletProcessor {
-  constructor() {
+  constructor({ processorOptions } = {}) {
     super();
-    this.samples = new Float32Array(MAX_SAMPLES + 256);
+    const chunkMs = Math.min(5800, Math.max(1000, Number(processorOptions?.chunkMs) || 5800));
+    this.maxSamples = Math.round(sampleRate * chunkMs / 1000);
+    this.samples = new Float32Array(this.maxSamples + 256);
     this.before = new Float32Array(PRE_ROLL);
     this.beforeAt = 0;
     this.beforeLength = 0;
     this.length = 0;
     this.voice = 0;
     this.quiet = 0;
+    this.endFrame = 0;
+    this.generation = 0;
     this.stopped = false;
-    this.port.onmessage = () => {
+    this.port.onmessage = ({ data }) => {
+      if (data?.type === 'reset') {
+        this.generation = data.generation;
+        this.length = this.voice = this.quiet = this.beforeAt = this.beforeLength = 0;
+        return;
+      }
       this.stopped = true;
       this.emit(true);
       this.port.postMessage({ stopped: true });
@@ -25,7 +33,8 @@ class AudioCapture extends AudioWorkletProcessor {
   emit(closes) {
     if (this.voice >= MIN_VOICE) {
       const samples = this.samples.slice(0, this.length);
-      this.port.postMessage({ samples, closes }, [samples.buffer]);
+      this.port.postMessage({ samples, closes, endFrame: this.endFrame, trailingSamples: this.quiet,
+        generation: this.generation }, [samples.buffer]);
     }
     this.length = this.voice = this.quiet = 0;
   }
@@ -34,6 +43,7 @@ class AudioCapture extends AudioWorkletProcessor {
     if (this.stopped) return false;
     const frame = inputs[0]?.[0];
     if (!frame?.length) return true;
+    this.endFrame = currentFrame + frame.length;
     let energy = 0;
     for (const sample of frame) energy += sample * sample;
     const voiced = energy / frame.length >= 0.006 ** 2;
@@ -56,7 +66,7 @@ class AudioCapture extends AudioWorkletProcessor {
     this.voice += voiced ? frame.length : 0;
     this.quiet = voiced ? 0 : this.quiet + frame.length;
     const closes = this.quiet >= PAUSE;
-    if (closes || this.length >= MAX_SAMPLES) this.emit(closes);
+    if (closes || this.length >= this.maxSamples) this.emit(closes);
     return true;
   }
 }

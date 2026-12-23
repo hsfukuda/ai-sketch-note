@@ -5,6 +5,7 @@ import { Listener, Chunker } from './speech.js';
 import { MultilingualListener } from './multilingual.js';
 import { discussionContent } from './speech-content.js';
 import { localSketch } from './local.js';
+import { tailSegments } from './segments.js';
 import { FONT_LOADS, STYLES } from './blocks.js';
 import { Diag } from './diag.js';
 import { later, cancel, usesWorker } from './timer.js';
@@ -47,17 +48,23 @@ const state = {
   drawing: false,
   demo: false,
   buffer: '', // palavras já ouvidas que ainda não foram enviadas à IA
+  bufferSegments: [],
   closed: true, // o último punhado ouvido terminou no fim de uma frase
   bufferSince: 0, // quando chegou a palavra mais antiga do buffer
+  bufferVoiceEnd: null, // fim de voz do último trecho multilíngue no buffer
   carry: '', // trecho enviado que não gerou desenho: vai de novo junto com o próximo
   carrySince: 0, // quando chegou a palavra mais antiga do trecho que voltou
+  openTail: '', // final do trecho que renderizou, mas foi cortado no meio da fala
+  openSegments: [],
+  carrySegments: [],
   waited: 0, // quantas vezes seguidas a IA respondeu sem desenhar (o trecho foi esperar mais)
   context: '', // o que já foi enviado (dá contexto ao próximo trecho)
+  contextSegments: [],
   said: '', // legenda
   interim: '',
   lastHeard: 0,
   lastSent: 0,
-  lag: 0, // segundos entre a fala e o começo do desenho, no último trecho
+  lag: 0, // segundos entre a fala e a chegada das operações, no último trecho
   aiDown: !config.llm,
   reviewing: false, // a revisão (segunda leitura, em segundo plano) está em andamento
   reviewDue: false, // há fala nova desde a última revisão
@@ -124,6 +131,11 @@ function paintCaption() {
   els.caption.classList.toggle('fits', done.offsetWidth + live.offsetWidth <= els.caption.clientWidth);
 }
 
+function preview(text) {
+  state.interim = text;
+  showCaption();
+}
+
 // O que a IA entendeu que a fala fez com o desenho. Não aparece na tela: fica só no
 // histórico, para conferir pelo console (sketchnote.reads).
 const READS = new Set(['adds', 'completes', 'corrects', 'denies', 'confirms', 'stresses', 'connects', 'groups', 'promotes', 'reorders', 'reframes', 'concludes']);
@@ -140,7 +152,9 @@ board.onbusy = (busy) => { state.drawing = busy; refresh(); };
 // ------------------------------------------------------- da fala ao desenho
 
 let timer;
-const MIN_GAP = 900; // intervalo mínimo entre dois pedidos à IA (ms)
+const segmentPrefix = Date.now().toString(36);
+let segmentSequence = 0;
+const MIN_GAP = 900; // intervalo mínimo entre os inícios de dois pedidos à IA (ms)
 // Pedaços de 4 palavras faziam a IA completar a frase com palpites. Agora o trecho vai quando
 // a frase termina (pausa da fala) ou, numa fala longa sem pausa, quando junta palavras
 // suficientes para dizer alguma coisa.
@@ -151,7 +165,7 @@ const QUIET_MS = 3000; // nada novo há este tempo: manda o que houver
  * Chamado a cada punhado de palavras ouvidas (microfone, texto digitado ou demo).
  * "closes" diz se o punhado termina onde a frase terminou; texto digitado é uma frase inteira.
  */
-function heard(text, closes = true, since = Date.now()) {
+function heard(text, closes = true, since = Date.now(), voiceEnd = null) {
   const t = String(text || '').replace(/\s+/g, ' ').trim();
   if (!t) { state.closed = Boolean(closes); if (state.buffer) schedule(0); return; }
   state.said = `${state.said} ${t}`.trim().slice(-600);
@@ -162,12 +176,14 @@ function heard(text, closes = true, since = Date.now()) {
   state.closed = Boolean(closes);
   if (!state.buffer) state.bufferSince = since;
   state.buffer += (state.buffer ? ' ' : '') + content;
+  state.bufferSegments.push({ id: `${segmentPrefix}-${++segmentSequence}`, text: content, start: since, end: voiceEnd });
+  state.bufferVoiceEnd = voiceEnd;
   state.lastHeard = Date.now();
   refresh();
   schedule(0);
 }
 
-function schedule(ms = 150) {
+function schedule(ms) {
   // Relógio do Worker: com a janela oculta o envio à IA continua no ritmo da fala.
   cancel(timer);
   timer = later(tick, ms);
@@ -177,7 +193,8 @@ function tick() {
   if (state.thinking || !state.buffer) return;
   const now = Date.now();
   const words = `${state.carry} ${state.buffer}`.trim().split(' ').length;
-  if (now - state.lastSent < MIN_GAP) { schedule(); return; }
+  const gap = MIN_GAP - (now - state.lastSent);
+  if (gap > 0) { schedule(gap); return; }
   const ready = state.closed || words >= LONG_WORDS || now - state.lastHeard > QUIET_MS;
   if (!ready) { schedule(250); return; }
   send();
@@ -185,13 +202,20 @@ function tick() {
 
 async function send() {
   const fresh = state.buffer;
+  const freshSegments = state.bufferSegments.splice(0);
+  const segments = tailSegments([...(state.carry ? state.carrySegments : state.openSegments), ...freshSegments]);
   // O atraso conta desde a palavra mais antiga do pedido, inclusive a do trecho que voltou.
   const since = state.carry && state.carrySince ? state.carrySince : state.bufferSince;
+  const voiceEnd = state.bufferVoiceEnd;
+  const textAt = state.lastHeard;
   const ends = state.closed; // o trecho termina no fim de uma frase
   const chunk = state.carry ? `${state.carry} ${fresh}` : fresh;
   state.buffer = '';
   state.thinking = true;
+  state.lastSent = Date.now();
+  const timing = { voiceEnd, textAt, sentAt: state.lastSent };
   refresh();
+  const sheet = board.model;
   const snapshot = board.getState();
   const sentAt = performance.now();
   let discarded = false;
@@ -203,42 +227,58 @@ async function send() {
       const r = await api('/api/sketch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ board: snapshot, previous: state.context.slice(-900), chunk, ends, waited: state.waited, illustrate: board.illustrates, wordy: board.wordy, story: board.story, page: board.page ? board.style : '', multilingual: Boolean(multilingual && !state.demo) }),
+        body: JSON.stringify({ board: snapshot, previous: state.context.slice(-900), continuation: state.carry ? '' : state.openTail,
+          chunk, segments, ends, waited: state.waited, illustrate: board.illustrates, wordy: board.wordy,
+          story: board.story, page: board.page ? board.style : '', multilingual: Boolean(multilingual && !state.demo) }),
       });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
-      resp = await r.json();
+      resp = await r.json().catch(() => null);
+      if (board.model !== sheet) return;
+      if (!r.ok || !resp) throw Object.assign(new Error(resp?.error || `HTTP ${r.status}`), { attempts: resp?.attempts });
       // A IA devolve o trecho com as palavras mal reconhecidas corrigidas pelo contexto.
       if (resp.heard) revise(chunk, resp.heard, false);
     }
     discarded = resp.discardNew === true;
     const drew = Boolean(resp.title) || (resp.ops || []).length > 0;
+    state.openTail = !ends && !discarded ? chunk.slice(-180) : '';
+    state.openSegments = state.openTail ? tailSegments(segments, 180) : [];
     // Nada desenhado (frase ainda pela metade): o trecho volta junto com o próximo.
     // Numa fala sem pausas (palestra, vídeo) a frase nunca "termina": depois de uma resposta
     // vazia o pedido seguinte avisa a IA ("waited") para desenhar já o que estiver completo.
-    if (drew || discarded) { state.carry = ''; state.waited = 0; } else {
+    if (drew || discarded) { state.carry = ''; state.carrySegments = []; state.waited = 0; } else {
       if (!state.carry) state.carrySince = since;
       state.carry = chunk.slice(-400);
+      state.carrySegments = tailSegments(segments, 400);
       state.waited += 1;
     }
     if (drew) state.lag = (Date.now() - since) / 1000;
-    diag?.ai({ total: performance.now() - sentAt, lag: drew ? state.lag : 0, chunk, resp });
-    board.enqueue(resp);
+    const responseTiming = { ...timing, receivedAt: Date.now(), mode: state.aiDown ? 'local' : 'model' };
+    diag?.ai({ ...responseTiming, total: performance.now() - sentAt, lag: drew ? state.lag : 0, chunk, resp });
+    board.enqueue(resp, diag?.firstScene(responseTiming), segments);
     showReads(resp.read);
     if (drew) reviewSoon();
   } catch (e) {
+    if (board.model !== sheet) return;
     console.warn('IA indisponível, usando o modo local:', e);
-    diag?.ai({ chunk, error: String(e.message || e).slice(0, 120) });
+    const responseTiming = { ...timing, receivedAt: Date.now(), mode: 'local-fallback' };
+    diag?.ai({ ...responseTiming, chunk, attempts: e.attempts, error: String(e.message || e).slice(0, 120) });
     state.carry = '';
+    state.carrySegments = [];
+    state.openTail = !ends ? chunk.slice(-180) : '';
+    state.openSegments = state.openTail ? tailSegments(segments, 180) : [];
     state.waited = 0;
-    board.enqueue(localSketch(chunk, snapshot));
+    board.enqueue(localSketch(chunk, snapshot), diag?.firstScene(responseTiming), segments);
     notify('AI unavailable right now: drawing in local mode');
   } finally {
-    if (!discarded) state.context = `${state.context} ${fresh}`.slice(-4000);
-    for (const [old, neu] of state.fixed.splice(0)) state.context = swapLast(state.context, old, neu) ?? state.context;
+    if (board.model === sheet) {
+      if (!discarded) {
+        state.context = `${state.context} ${fresh}`.slice(-4000);
+        state.contextSegments = tailSegments([...state.contextSegments, ...freshSegments], 4000);
+      }
+      for (const [old, neu] of state.fixed.splice(0)) state.context = swapLast(state.context, old, neu) ?? state.context;
+    }
     state.thinking = false;
-    state.lastSent = Date.now();
     refresh();
-    if (state.buffer) schedule();
+    if (state.buffer) schedule(0);
   }
 }
 
@@ -316,6 +356,9 @@ async function runReview() {
   if (state.thinking) { reviewSoon(400); return; }
   state.reviewing = true;
   state.reviewDue = false;
+  const sheet = board.model;
+  const revision = board.revision;
+  const segments = tailSegments([...state.contextSegments, ...state.bufferSegments], 2400);
   refresh();
   const t0 = Date.now();
   try {
@@ -323,15 +366,21 @@ async function runReview() {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        board: board.getState(), transcript: `${state.context} ${state.buffer}`.trim().slice(-2400),
+        board: board.getState(), transcript: `${state.context} ${state.buffer}`.trim().slice(-2400), segments,
         illustrate: board.illustrates, wordy: board.wordy, page: board.page ? board.style : '',
       }),
     });
     if (r.ok) {
       const resp = await r.json();
+      diag?.review({ duration: Date.now() - t0, model: resp.model, usage: resp.usage });
       state.reviewMs = Date.now() - t0;
+      if (board.model !== sheet) return;
+      if (board.revision !== revision || state.thinking) {
+        state.reviewDue = true;
+        return;
+      }
       if ((resp.ops || []).length || resp.title || resp.footer) state.reviewed += 1;
-      board.enqueue(resp);
+      board.enqueue(resp, null, segments);
       showReads(resp.read, true);
     }
   } catch (e) {
@@ -360,8 +409,10 @@ const MIC_ERRORS = {
 const Microphone = multilingual ? MultilingualListener : Listener;
 const listener = new Microphone({
   api,
+  capture: config.capture,
   onWords: heard,
-  onInterim: (t) => { state.interim = t; showCaption(); },
+  onTiming: (event) => diag?.transcription(event),
+  onInterim: preview,
   onState: (on, finishing = false) => {
     state.listening = on;
     state.finishingMic = finishing;
@@ -417,7 +468,10 @@ if (config.llm) {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ thing, ...extra }),
-  }).then((r) => (r.ok ? r.json() : null)).then((j) => j?.draw || null).catch(() => null);
+  }).then((r) => (r.ok ? r.json() : null)).then((j) => {
+    if (j) diag?.draw(j);
+    return j?.draw || null;
+  }).catch(() => null);
 }
 // Sempre ligadas quando há IA no servidor (o botão saiu da barra).
 board.setArt(Boolean(config.llm));
@@ -512,14 +566,22 @@ els.clear.addEventListener('click', () => {
   if (board.count && !window.confirm('Erase this sketchnote and start a new one?')) return;
   stopDemo();
   cancel(timer);
+  cancel(reviewTimer);
+  state.reviewDue = false;
   state.buffer = '';
+  state.bufferSegments = [];
   state.carry = '';
+  state.carrySegments = [];
+  state.openTail = '';
+  state.openSegments = [];
   state.waited = 0;
   state.context = '';
+  state.contextSegments = [];
   state.said = '';
   state.interim = '';
   state.lag = 0;
   state.fixed = [];
+  listener.discardPending();
   board.clear();
   showCaption();
   refresh();
@@ -534,7 +596,7 @@ else if (state.aiDown) notify('No OCI GenAI key: drawing in local mode', 9000);
 refresh();
 
 // Ganchos para depuração e testes pelo console.
-window.sketchnote = { board, heard, speak, startDemo, stopDemo, state, reads: readLog, mic: listener, diag };
+window.sketchnote = { board, heard, preview, speak, startDemo, stopDemo, state, reads: readLog, mic: listener, diag };
 // Cenários de teste (public/js/cenarios.js): falas em que o sentido muda no meio do caminho.
 window.sketchnote.cenario = (id, opts) => import('./cenarios.js').then((m) => m.rodar(window.sketchnote, id, opts));
 window.sketchnote.cenarios = (opts) => import('./cenarios.js').then((m) => m.rodarTodos(window.sketchnote, opts));
