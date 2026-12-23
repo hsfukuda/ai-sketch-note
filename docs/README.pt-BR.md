@@ -18,10 +18,11 @@ ligadas por setas com a palavra que leva de um ponto ao seguinte ("por isso", "m
 
 ## Como rodar
 
-Precisa só do Node 20 ou mais novo. Não há dependências para instalar.
+Use Node 20 ou mais novo e instale as dependências de assinatura da OCI com `npm install`.
 
 ```bash
 cd sketchnote-ao-vivo
+npm install
 node server.mjs
 ```
 
@@ -141,22 +142,43 @@ Como a IA não é determinística, o placar varia um pouco de uma rodada para ou
 
 ## Configuração
 
+Com Node.js 20.12 ou mais recente, o servidor lê o `.env` ao lado de `server.mjs`. O Git ignora esse arquivo, e as variáveis do ambiente do processo têm prioridade.
+
 | Variável | Padrão | Para quê |
 | --- | --- | --- |
 | `OCI_GENAI_API_KEY` | item `oci-genai-api-key` do Keychain (macOS) | chave do OCI Generative AI; fica só no servidor |
 | `OCI_GENAI_REGION` | `us-chicago-1` | região do endpoint |
 | `SKETCH_MODEL` | `openai.gpt-4.1,xai.grok-4.20-0309-non-reasoning` | modelos, em ordem de tentativa |
 | `SKETCH_SPEECH_MODEL` | seleção por duração do trecho | modelo de transcrição de áudio; `none` ativa a captura de um idioma pelo navegador |
+| `OCI_TRANSCRIBE_REGION` | `sa-vinhedo-1` | região do GPT-Transcribe quando `SKETCH_SPEECH_MODEL=openai.gpt-transcribe` |
+| `OCI_TRANSCRIBE_COMPARTMENT_ID` | definido pelo operador | compartimento autorizado para transcrição com GPT-Transcribe |
+| `OCI_TRANSCRIBE_PROFILE` / `OCI_TRANSCRIBE_CONFIG_FILE` | `DEFAULT` / `~/.oci/config` | perfil IAM do OCI com chave de assinatura para GPT-Transcribe |
+| `OCI_SKETCH_REGION` | região do endpoint OCI configurado | direciona opcionalmente a interpretação do desenho para uma região via mesma configuração IAM |
 | `SKETCH_MULTILINGUAL_MODEL` | `openai.gpt-6.2-sol` | modelo que cria as anotações na captura multilíngue |
+| `SKETCH_MULTILINGUAL_API` | `chat` | `chat` ou `responses` para o modelo principal do desenho multilíngue |
+| `SKETCH_RESPONSES_URL` | `<SKETCH_LLM_BASE_URL>/responses` | endpoint opcional de Responses na OCI, com chave de API |
+| `SKETCH_MULTILINGUAL_EFFORT` | `low` para GPT-6.2 Sol | esforço de raciocínio do modelo principal na captura multilíngue. GPT-6 Luna aceita, entre outros, `none`, `low`, `medium` e `high` |
+| `SKETCH_MULTILINGUAL_SERVICE_TIER` | padrão do endpoint | solicita `fast` para o modelo principal na captura multilíngue e registra no diagnóstico o modo efetivamente usado |
+| `SKETCH_AUDIO_CHUNK_MS` | `5800` | duração máxima do corte, entre 1000 e 5800 ms, preservando a detecção de pausas |
+| `SKETCH_TRANSCRIBE_STREAM` | `0` | `1` ativa prévias da legenda no streaming do resultado de cada trecho do GPT-Transcribe |
+| `SKETCH_VISUAL_COMPOSITIONS` | `0` | `1` pede ao modelo composições para etapas, comparações e métricas |
 | `DRAW_MODEL` | `openai.gpt-6.2-sol` | modelo que desenha as figuras do zero (Figuras da IA) e as ilustrações do estilo Cena ilustrada |
 | `REVIEW_MODEL` | igual a `DRAW_MODEL` | modelo da revisão em segundo plano (relações, o que deixou de valer, ideia central); `none` desliga |
 | `REVIEW_EFFORT` | `low` | esforço de raciocínio da revisão |
 | `DRAW_EFFORT` | `low` | esforço de raciocínio desse modelo; `none` não envia o ajuste |
 | `PORT` / `HOST` | `4173` / `127.0.0.1` | onde o servidor escuta |
 
-Os dois modelos padrão responderam em cerca de 1 s por trecho nos testes; modelos com raciocínio são mais lentos e atrasam o desenho.
+Compare os interpretadores com o mesmo áudio, o mesmo estilo e a revisão na mesma configuração. Meça o primeiro traço visível e os fatos preservados para escolher o perfil.
 
 Para desenhar figuras do zero é o contrário: os modelos rápidos (`gpt-4.1`, `gpt-4o`, `grok-4.20`) devolvem borrões irreconhecíveis, e só os modelos com raciocínio desenham bem. O `gpt-6.2-sol` com esforço baixo levou de 3,6 a 4,7 s por figura, o melhor tempo entre os que desenham bem; por isso as figuras da IA são pedidas em segundo plano, até quatro ao mesmo tempo, sem segurar o desenho ao vivo.
+
+### Piloto com Terra
+
+Use o [perfil Terra Fast do README](../README.md#terra-validation-profile) com `OCI_GENAI_API_KEY`, `OCI_TRANSCRIBE_COMPARTMENT_ID` e seu perfil IAM. O Terra 6.1 `low` Fast interpreta a fala via Responses em Chicago. O GPT‑Transcribe recebe o áudio em Vinhedo. O Sol 6.2 `low` revisa o quadro em segundo plano via Chat Completions e a cadeia de fallback do desenho também usa Chat Completions.
+
+As prévias da transcrição aparecem apenas na legenda. O app envia os finais em ordem de captura e os usa para embasar os fatos e relações do desenho. O modo local trabalha com composição livre, Info e História. O diagnóstico registra p95, a soma de `usage.total_tokens` devolvidos pela API e os segundos do GPT-Transcribe. Se a API omitir o total, a soma de entrada e saída aparece separada como derivada. O custo usa os preços de entrada, cache, saída e transcrição. Quando a opção com texto está ativa, o relatório inclui os trechos associados aos fatos.
+
+Rode `npm test` para conferir o fluxo de Responses, as prévias, o fallback e a origem dos fatos. Para reproduzir os testes com áudio, use o [servidor de replay](../scripts/serve-session-replays.mjs) e o [script de medição do Playwright](../scripts/measure-session-replays.cjs).
 
 ## Publicar numa VM (com senha)
 
@@ -207,7 +229,7 @@ Para atualizar o app depois: copiar os arquivos para `/opt/sketchnote` e
 
 - **Áudio**: na captura multilíngue, os trechos vão do navegador para o servidor do app e seguem para o OCI Generative AI na região configurada. O app processa os trechos em memória. No modo de um idioma, o navegador usa o serviço de reconhecimento de voz do fabricante.
 - **Texto da conversa**: os trechos transcritos vão para o OCI Generative AI, na região configurada. Com as Figuras da IA, o nome de cada desenho também vai, para ser desenhado. No estilo Cena ilustrada vai a descrição de cada cena e o desenho atual dela, para ser ajustado.
-- **Desenho**: fica no `localStorage` do navegador, nesta máquina.
+- **Desenho e origem dos fatos**: o navegador guarda o quadro e os trechos confirmados citados nele no `localStorage`. Limpar o quadro apaga esses dados e descarta o áudio ainda pendente da folha anterior. Se o microfone estiver ligado, a captura continua para a folha nova. O diagnóstico exporta os trechos apenas quando a pessoa escolhe incluir o texto.
 
 Leve isso em conta antes de usar em reuniões com conteúdo confidencial.
 
@@ -263,7 +285,9 @@ A pintura do desenho continua parada enquanto a janela está oculta e é refeita
 **Diagnóstico.** O botão "Diagnóstico" não abre o microfone: ele só observa o que o
 reconhecedor e a IA já fazem. Ao ser clicado de novo, baixa um relatório com uma linha a cada
 30 s (palavras entregues, respostas do reconhecedor, sessões, pedidos à IA e quantos vieram
-vazios, atraso, pintura da página, tempo com a janela oculta). Na hora de baixar ele pergunta se
+vazios, atraso, pintura da página, tempo com a janela oculta). O relatório registra os modelos
+tentados e o p95 da captura, fila, transcrição, interpretação e SVG. Na captura multilíngue,
+mede também do fim estimado da voz até o quadro após a inserção da cena do trecho. Na hora de baixar ele pergunta se
 deve incluir o texto: com OK, o relatório traz também cada frase definitiva do reconhecedor (com
 a confiança dele), as palavras que ficaram só em prévia e se perderam, e o que a IA desenhou com
 cada trecho. O arquivo fica só na sua máquina.
