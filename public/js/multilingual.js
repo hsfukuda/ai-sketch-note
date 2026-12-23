@@ -1,4 +1,5 @@
 import { later, cancel } from './timer.js';
+import { sseEvents } from './sse.js';
 
 const RATE = 16000;
 const MAX_PENDING = 8;
@@ -29,8 +30,8 @@ function wav(samples) {
 }
 
 export class MultilingualListener {
-  constructor({ api, onWords, onState, onError, onNoVoice, onIssue }) {
-    Object.assign(this, { api, onWords, onState, onError, onNoVoice, onIssue });
+  constructor({ api, onWords, onInterim, onState, onError, onNoVoice, onIssue, onTiming, capture = {} }) {
+    Object.assign(this, { api, onWords, onInterim, onState, onError, onNoVoice, onIssue, onTiming, capture });
     this.supported = Boolean(navigator.mediaDevices?.getUserMedia && window.AudioContext && window.AudioWorkletNode);
     this.lang = 'auto';
     this.diag = { starts: 0, ends: 0, chunks: 0, empty: 0, recovered: 0, dropped: 0, results: 0, lastResult: 0, lastError: '', stuck: 0 };
@@ -39,7 +40,7 @@ export class MultilingualListener {
   async start() {
     if (!this.supported) { this.onError('capture-unsupported'); return; }
     if (this.session) this._dispose(this.session);
-    const session = { requests: [], active: 0, abort: new AbortController() };
+    const session = { requests: [], active: 0, generation: 0, abort: new AbortController() };
     this.session = session;
     this.onState(true);
     try {
@@ -57,13 +58,14 @@ export class MultilingualListener {
       if (this.session !== session) return;
 
       const capture = session.capture = new AudioWorkletNode(context, 'sketchnote-capture', {
-        channelCount: 1, channelCountMode: 'explicit',
+        channelCount: 1, channelCountMode: 'explicit', processorOptions: { chunkMs: this.capture.chunkMs },
       });
       capture.onprocessorerror = () => this._fail(session, 'audio-capture');
       capture.port.onmessage = ({ data }) => {
         if (this.session !== session || session.closed) return;
         if (data.stopped) { this._closeAudio(session); this._pump(session); return; }
-        const { samples, closes } = data;
+        if (data.generation !== session.generation) return;
+        const { samples, closes, endFrame, trailingSamples = 0 } = data;
         if (session.voiceTimer) {
           cancel(session.voiceTimer);
           session.voiceTimer = null;
@@ -71,7 +73,16 @@ export class MultilingualListener {
         }
         this.diag.chunks += 1;
         if (session.requests.length >= MAX_PENDING) { this._drop('fila cheia'); return; }
-        session.requests.push({ samples, closes, since: Date.now() - samples.length / RATE * 1000 });
+        const capturedAt = Date.now();
+        // O relógio do áudio evita atribuir ao falante o atraso da entrega pelo MessagePort.
+        const cutAt = Number.isFinite(endFrame)
+          ? capturedAt - Math.max(0, context.currentTime - endFrame / RATE) * 1000
+          : capturedAt;
+        session.requests.push({
+          samples, closes, capturedAt,
+          since: cutAt - samples.length / RATE * 1000,
+          voiceEnd: cutAt - trailingSamples / RATE * 1000,
+        });
         this._pump(session);
       };
       session.source = context.createMediaStreamSource(session.stream);
@@ -101,39 +112,74 @@ export class MultilingualListener {
     session.stopTimer = later(() => { this._closeAudio(session); this._pump(session); }, 1000);
   }
 
+  /** Descarta a fila e o corte aberto da folha anterior, mantendo a captura ativa. */
+  discardPending() {
+    const session = this.session;
+    if (!session?.capture) return;
+    if (session.stopping || session.closed) { this._dispose(session); return; }
+    session.generation += 1;
+    session.requests.length = 0;
+    session.abort.abort();
+    session.abort = new AbortController();
+    session.capture.port.postMessage({ type: 'reset', generation: session.generation });
+    this.onInterim?.('');
+  }
+
   _pump(session) {
     if (this.session !== session) return;
     while (session.requests[0]?.done) {
-      const { text, closes, since, dropped } = session.requests.shift();
+      const { text, closes, since, voiceEnd, dropped, capturedAt, sentAt, receivedAt, model, attempts, usage, firstDeltaAt } = session.requests.shift();
+      this.onTiming?.({ voiceEnd, capturedAt, sentAt, receivedAt, deliveredAt: Date.now(), model, attempts, dropped, usage, firstDeltaAt });
       if (dropped) this.onWords('', true);
       if (text) {
         this.trace?.push([Date.now(), 'final multilíngue', text]);
-        this.onWords(text, closes, since);
+        this.onWords(text, closes, since, voiceEnd);
       }
     }
     for (const job of session.requests) {
       if (session.active >= CONCURRENCY) break;
       if (job.samples) this._transcribe(session, job);
     }
+    this.onInterim?.(session.requests[0]?.preview || '');
     if (session.closed && !session.requests.length) this._dispose(session);
   }
 
   async _transcribe(session, job) {
     session.active += 1;
+    const sessionSignal = session.abort.signal;
+    const obsolete = () => this.session !== session || sessionSignal.aborted;
     const samples = job.samples;
     job.samples = null;
     try {
       const body = wav(samples);
+      job.sentAt = Date.now();
       const response = await this.api('/api/transcribe', {
         method: 'POST',
-        headers: { 'content-type': 'audio/wav' },
+        headers: { 'content-type': 'audio/wav', ...(this.capture.stream ? { accept: 'text/event-stream' } : {}) },
         body,
-        signal: AbortSignal.any([session.abort.signal, AbortSignal.timeout(21000)]),
+        signal: AbortSignal.any([sessionSignal, AbortSignal.timeout(21000)]),
       });
+      let result;
+      if (response.headers.get('content-type')?.includes('text/event-stream')) {
+        for await (const event of sseEvents(response.body)) {
+          if (obsolete()) return;
+          if (event.type === 'final' || event.type === 'error') { result = event; continue; }
+          if (event.type === 'reset') job.preview = '';
+          else if (event.type === 'delta' && typeof event.delta === 'string') {
+            job.firstDeltaAt ??= Date.now();
+            job.preview = `${job.preview || ''}${event.delta}`.slice(0, 1000);
+          }
+          if (session.requests[0] === job) this.onInterim?.(job.preview || '');
+        }
+      } else result = await response.json();
+      const { text, recovered, model, attempts, usage, error } = result || {};
+      job.model = model;
+      job.attempts = attempts;
+      job.usage = usage;
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const { text, recovered } = await response.json();
+      if (error) throw new Error(error);
       if (typeof text !== 'string') throw new Error('resposta sem texto');
-      if (this.session !== session) return;
+      if (obsolete()) return;
       if (recovered) {
         this.diag.recovered += 1;
         this.trace?.push([Date.now(), 'trecho recuperado', 'segunda tentativa']);
@@ -144,10 +190,11 @@ export class MultilingualListener {
       job.text = text;
       job.done = true;
     } catch (e) {
-      if (this.session !== session) return;
+      if (obsolete()) return;
       job.done = job.dropped = true;
       this._drop(e.name === 'TimeoutError' ? 'tempo esgotado' : e.message);
     } finally {
+      job.receivedAt = Date.now();
       session.active -= 1;
       this._pump(session);
     }
@@ -176,6 +223,7 @@ export class MultilingualListener {
 
   _dispose(session) {
     this.session = null;
+    this.onInterim?.('');
     session.abort.abort();
     this._closeAudio(session);
     if (session.stopping) this.onState(false);

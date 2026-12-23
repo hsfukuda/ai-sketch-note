@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Sketchnote ao Vivo — servidor local, sem dependências.
+// Sketchnote ao Vivo — servidor local.
 // Serve a página e traduz trechos da conversa em operações de desenho usando o
 // OCI Generative AI (endpoint compatível com OpenAI).
 //
@@ -10,13 +10,23 @@ import http from 'node:http';
 import https from 'node:https';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { guard, authEnabled } from './auth.mjs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ICON_NAMES } from './public/js/icons.js';
 import { MODELOS, BLOCOS, EXEMPLO } from './public/js/modelos.js';
 import { discussionContent } from './public/js/speech-content.js';
+import { tokenUsage } from './public/js/session-cost.js';
+import { tailSegments } from './public/js/segments.js';
+import { createOciTranscriber, GPT_TRANSCRIBE } from './oci-transcribe.mjs';
+import { createOciInference } from './oci-inference.mjs';
+
+try {
+  process.loadEnvFile?.(new URL('./.env', import.meta.url));
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+}
+const { guard, authEnabled } = await import('./auth.mjs');
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 const PORT = Number(process.env.PORT || 4173);
@@ -24,13 +34,41 @@ const HOST = process.env.HOST || '127.0.0.1';
 const REGION = process.env.OCI_GENAI_REGION || 'us-chicago-1';
 const BASE_URL = process.env.SKETCH_LLM_BASE_URL
   || `https://inference.generativeai.${REGION}.oci.oraclecloud.com/20231130/actions/v1`;
+const RESPONSES_URL = process.env.SKETCH_RESPONSES_URL || `${BASE_URL}/responses`;
 const SPEECH_MODEL = process.env.SKETCH_SPEECH_MODEL;
-const MULTILINGUAL_SKETCH_MODEL = process.env.SKETCH_MULTILINGUAL_MODEL || 'openai.gpt-6.2-sol';
+const TRANSCRIBE_REGION = process.env.OCI_TRANSCRIBE_REGION || 'sa-vinhedo-1';
+const IAM_INFERENCE = {
+  compartmentId: process.env.OCI_TRANSCRIBE_COMPARTMENT_ID,
+  profile: process.env.OCI_TRANSCRIBE_PROFILE,
+  configFile: process.env.OCI_TRANSCRIBE_CONFIG_FILE,
+};
+const regionalTranscribe = SPEECH_MODEL === GPT_TRANSCRIBE
+  ? createOciTranscriber({ ...IAM_INFERENCE, region: TRANSCRIBE_REGION }) : null;
+const SKETCH_REGION = process.env.OCI_SKETCH_REGION || REGION;
+const regionalSketch = process.env.OCI_SKETCH_REGION
+  ? createOciInference({ ...IAM_INFERENCE, region: SKETCH_REGION }) : null;
+const DEFAULT_MULTILINGUAL_MODEL = 'openai.gpt-6.2-sol';
+const MULTILINGUAL_SKETCH_MODEL = process.env.SKETCH_MULTILINGUAL_MODEL || DEFAULT_MULTILINGUAL_MODEL;
+const MULTILINGUAL_SKETCH_EFFORT = process.env.SKETCH_MULTILINGUAL_EFFORT
+  ?? (MULTILINGUAL_SKETCH_MODEL === DEFAULT_MULTILINGUAL_MODEL ? 'low' : undefined);
+const MULTILINGUAL_SKETCH_SERVICE_TIER = process.env.SKETCH_MULTILINGUAL_SERVICE_TIER || undefined;
+const MULTILINGUAL_SKETCH_API = process.env.SKETCH_MULTILINGUAL_API || 'chat';
+if (!['chat', 'responses'].includes(MULTILINGUAL_SKETCH_API)) throw new Error('SKETCH_MULTILINGUAL_API deve ser chat ou responses');
+const CAPTURE_MS = Math.min(5800, Math.max(1000, Number(process.env.SKETCH_AUDIO_CHUNK_MS) || 5800));
+const TRANSCRIBE_STREAM = process.env.SKETCH_TRANSCRIBE_STREAM === '1';
+const VISUAL_COMPOSITIONS = process.env.SKETCH_VISUAL_COMPOSITIONS === '1';
 const AUDIO_LIMIT = 44 + 16000 * 2 * 6;
 // Modelos que respondem em cerca de 1 s: o desenho precisa acompanhar a fala.
 // O segundo só é usado se o primeiro falhar.
 const MODELS = (process.env.SKETCH_MODEL || 'openai.gpt-4.1,xai.grok-4.20-0309-non-reasoning')
   .split(',').map((s) => s.trim()).filter(Boolean);
+
+const SKETCH_MODELS = MODELS.map((model) => ({ model }));
+const MULTILINGUAL_MODELS = [
+  { model: MULTILINGUAL_SKETCH_MODEL, effort: MULTILINGUAL_SKETCH_EFFORT,
+    serviceTier: MULTILINGUAL_SKETCH_SERVICE_TIER, api: MULTILINGUAL_SKETCH_API },
+  ...SKETCH_MODELS.filter(({ model }) => model !== MULTILINGUAL_SKETCH_MODEL),
+];
 
 // Modelo que desenha cada figura do zero. É bem mais lento (alguns segundos por figura)
 // porque os modelos rápidos não conseguem desenhar de forma reconhecível; por isso roda
@@ -83,7 +121,7 @@ RESPONSE FORMAT
 "scene" creates the next scene of the story (or changes an existing one when the id exists). "detail" adds a small drawing to the scene named in "of". "update" changes a scene or a detail by id; with "of" it moves a detail to another scene. Send only the fields that change. Do not send ids for new details.
 
 RULES
-- Draw EAGERLY. As soon as the words so far (previous tail + new words) name something drawable that is not on the board yet, draw it now, even from half a sentence. Do not wait for the speaker to finish the thought: a first guess can be renamed, completed or moved later with "update". The audience must see the drawing grow while the person is still talking.
+- Draw EAGERLY. As soon as the words so far (previous tail + new words) state a drawable fact, draw it now, even when the last clause is unfinished. Update that drawing when the speaker adds to or corrects the fact. The audience must see the drawing grow while the person is still talking.
 - Before adding, look at the board: if the idea is already drawn, do not draw it again. Complete or correct the existing scene or detail instead.
 - Think like an illustrator: for each idea ask "what would I draw?" and choose a concrete picture. The drawing carries the idea.
 - TEXT. Drawings first, words last. A scene label has 2 to 5 words that say what the beat is about in THIS talk ("vendas caíram 30%", not "queda"), same language as the speakers. A detail gets NO label when its drawing already says it (a clock for time, a phone, money, a lock for security, a person for people): send only the icon. Give a detail a label (1 to 4 words) when the drawing alone would not be understood by someone who did not hear the talk: a proper name, a specific term, what happened to the thing drawn ("site ficou lento", not "site"). Most details have no label: in a scene of 3 details, at most 1 has a label, unless they are proper names. Numbers always go in "value".
@@ -161,7 +199,7 @@ ${JSON.stringify(EXEMPLO)}
 
 RULES
 - ORGANIZE, do not transcribe. Group what is said by what it IS: the main idea, the problem, how it works, the steps, examples, who is involved, results, lessons, next steps. Each new fact goes into the section where it belongs, even if that section was opened long ago. Open a new section only when the fact belongs to none.
-- Work EAGERLY: as soon as the words so far carry a fact that is not on the page, add it now, even from half a sentence. A first guess can be reworded, completed or moved later with "update". The audience must see the page grow while the person is still talking.
+- Work EAGERLY: as soon as the words so far state a new fact, add it now, even when the last clause is unfinished. Update the existing item when the speaker adds to or corrects the fact. The audience must see the page grow while the person is still talking.
 - Keep the page clean as it grows: reword an item when the speaker completes the thought, merge items that say the same, move an item that fits better elsewhere, rename a heading, and change the "kind" of a section when its nature becomes clear (a list that turns out to be a sequence becomes "steps").
 - One item per thing the speaker actually said. Do not split one statement into several items, do not restate an item in other words, and when the speaker gives a count ("três passos") the section ends with exactly that many items.
 - A section has 2 to 5 items. A section with 6 items is marked "full": true: never add to it, open another one.
@@ -175,6 +213,13 @@ RULES
 - Set "title" as soon as the subject is clear; use null to keep title, subtitle or footer as they are.
 - "icon": pick the closest name from this list: ${ICON_NAMES.join(', ')}.${relate('section', 'item')}
 - On this page relations run through the empty corridors between the columns, so keep them few and meaningful: at most one link per response, about one link for every two sections.`;
+
+const FIGURE_RULES = `
+
+VISUAL BRIEF FOR THE MAIN FIGURE
+- When a library icon alone is too generic for a scene, supply "pic": a concrete visual description in English (at most 12 words, no lettering). Name the subject and the visible action or contrast. For "o cliente fotografa o documento pelo celular", use "a smartphone camera framing a paper document". Keep the icon for the immediate drawing.
+- Base the picture on what the speaker actually said. Keep the distinction between a fact, a proposal, a risk and a denied outcome. When that distinction needs words, use a neutral picture and preserve the distinction in the label or mark.
+- On a correction or a change of meaning, update "pic" or send "" when the icon and label now suffice. Keep the same brief for wording-only edits.`;
 
 // Regras a mais quando a folha está num estilo de cena ilustrada: cada cena é uma
 // ilustração só, que a IA de desenho vai ajustando conforme a fala avança.
@@ -261,6 +306,7 @@ WHEN "reference" IS GIVEN (and "current" is not) you are drawing the NEXT panel 
 
 const DRAW_SYSTEM = `You are a sketchnote artist. Draw what the user names as a quick marker doodle, the way a person draws it by hand on a whiteboard: simple, bold, instantly recognizable by its silhouette.
 The user message names an idea from a talk, sometimes followed by hints in parentheses (a generic icon name, the subject being discussed). Choose the single most recognizable object, person or tiny scene that shows that idea, and draw it.
+When the message describes a concrete picture, preserve the subjects, their action and their visible relationship in one readable scene.
 Answer with ONE JSON object: {"draw": ["<path d>", ...]}.
 - 3 to 9 SVG path "d" strings, drawn in a 100x100 box (leave a margin of about 8).
 - Only absolute commands M L C Q A Z, numbers with at most one decimal.
@@ -303,14 +349,14 @@ async function transcribe(audio, model, signal) {
     signal,
   });
   if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
-  let choice;
+  let response;
   try {
-    const response = await res.json();
-    choice = response.choices?.[0];
+    response = await res.json();
   } catch (e) {
     if (signal.aborted) throw e;
     throw new Error('resposta de transcrição inválida');
   }
+  const choice = response.choices?.[0];
   if (choice?.finish_reason === 'length') throw new Error('resposta de transcrição truncada');
   let result;
   try { result = parseJSON(choice?.message?.content); }
@@ -324,7 +370,7 @@ async function transcribe(audio, model, signal) {
   if (transcriptionInstructions.some((line) => words.includes(` ${line} `))) {
     throw new Error('instruções do transcritor repetidas na resposta');
   }
-  return text.slice(0, 1000);
+  return { text: text.slice(0, 1000), usage: tokenUsage(response, model, (audio.length - 44) / 32000) };
 }
 
 // O navegador envia WAV mono PCM de 16 bits a 16 kHz, com cabeçalho fixo de 44 bytes.
@@ -338,31 +384,57 @@ function isCaptureWav(audio) {
     && audio.toString('ascii', 36, 40) === 'data' && audio.readUInt32LE(40) === audio.length - 44;
 }
 
-async function askModel(model, payload, system, { effort, timeout = 20000 } = {}) {
-  const res = await fetch(`${BASE_URL}/chat/completions`, {
+async function askModel(model, payload, system, { effort, serviceTier, timeout = 20000, regional = null, api = 'chat' } = {}) {
+  const messages = [
+    { role: 'system', content: system },
+    { role: 'user', content: JSON.stringify(payload) },
+  ];
+  const format = { type: 'json_object' };
+  const responses = api === 'responses';
+  const options = { model, ...(serviceTier ? { service_tier: serviceTier } : {}) };
+  const request = responses
+    ? { ...options, input: messages, text: { format }, store: false,
+      ...(effort ? { reasoning: { effort } } : {}) }
+    : { ...options, messages, response_format: format,
+      ...(effort === undefined ? { temperature: 0.2 } : effort ? { reasoning_effort: effort } : {}) };
+  const signal = AbortSignal.timeout(timeout);
+  const route = responses ? '/responses' : '/chat/completions';
+  const res = regional ? await regional(route, request, signal) : await fetch(responses ? RESPONSES_URL : `${BASE_URL}${route}`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${apiKey()}`,
       'content-type': 'application/json',
       'accept-encoding': 'gzip',
     },
-    body: JSON.stringify({
-      model,
-      // Modelos que raciocinam recebem o esforço no lugar da temperatura.
-      ...(effort === undefined ? { temperature: 0.2 } : effort ? { reasoning_effort: effort } : {}),
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: JSON.stringify(payload) },
-      ],
-    }),
-    signal: AbortSignal.timeout(timeout),
+    body: JSON.stringify(request),
+    signal, redirect: 'error',
   });
   const body = await res.text();
   if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`), { status: res.status });
-  const content = JSON.parse(body).choices?.[0]?.message?.content;
-  const out = parseJSON(content);
-  if (out.discardNew === true) return { discardNew: true, read: [], ops: [] };
+  const response = JSON.parse(body);
+  const usage = tokenUsage(response, model);
+  const choice = response.choices?.[0];
+  const content = responses
+    ? (response.output || []).filter((item) => item.type === 'message' && item.role === 'assistant')
+      .flatMap((item) => item.content || []).filter((part) => part.type === 'output_text').map((part) => part.text).join('')
+    : choice?.message?.content;
+  let out;
+  try {
+    if ((responses && response.status !== 'completed') || choice?.finish_reason === 'length') {
+      throw new Error('resposta do interpretador incompleta');
+    }
+    out = parseJSON(content);
+    if (!out || typeof out !== 'object' || Array.isArray(out)) throw new Error('resposta do interpretador inválida');
+  } catch (e) {
+    throw Object.assign(e, { usage });
+  }
+  const inference = {
+    providerModel: typeof response.model === 'string' ? response.model : null,
+    reasoningTokens: usage?.reasoning ?? null,
+    serviceTier: typeof response.service_tier === 'string' ? response.service_tier : null,
+    usage,
+  };
+  if (out.discardNew === true) return { discardNew: true, read: [], ops: [], ...inference };
   const text = (v) => (typeof v === 'string' ? v : null);
   const read = (Array.isArray(out.read) ? out.read : []).slice(0, 4)
     .map((r) => ({ does: text(r?.does) || '', on: text(r?.on) || '', note: (text(r?.note) || '').slice(0, 60) }))
@@ -374,6 +446,7 @@ async function askModel(model, payload, system, { effort, timeout = 20000 } = {}
     footer: text(out.footer),
     heard: (text(out.heard) || '').slice(0, 2600),
     ops: Array.isArray(out.ops) ? out.ops : [],
+    ...inference,
   };
 }
 
@@ -400,23 +473,23 @@ async function drawOnce(thing, effort, system = DRAW_SYSTEM, max = 14) {
   });
   const body = await res.text();
   if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`), { status: res.status });
-  const draw = parseJSON(JSON.parse(body).choices?.[0]?.message?.content).draw;
-  return Array.isArray(draw) ? draw.filter((d) => typeof d === 'string').slice(0, max) : [];
+  const response = JSON.parse(body);
+  const draw = parseJSON(response.choices?.[0]?.message?.content).draw;
+  return { draw: Array.isArray(draw) ? draw.filter((d) => typeof d === 'string').slice(0, max) : [],
+    usage: tokenUsage(response, DRAW_MODEL) };
 }
 
-/** Desenha uma figura do zero. O mesmo pedido é desenhado uma vez só. */
-function drawThing(thing) {
-  const key = thing.toLowerCase();
-  if (!drawCache.has(key)) {
-    if (drawCache.size > 600) drawCache.clear();
-    const effort = DRAW_EFFORT === 'none' ? '' : DRAW_EFFORT;
-    const job = drawOnce(thing, effort)
-      // Modelo que não aceita o ajuste de raciocínio: tenta de novo sem ele.
-      .catch((e) => (e.status === 400 && effort ? drawOnce(thing, '') : Promise.reject(e)));
-    job.catch(() => drawCache.delete(key));
-    drawCache.set(key, job);
-  }
-  return drawCache.get(key);
+/** Somente a chamada que criou a figura recebe a medição de consumo. */
+function drawCached(key, text, system, max) {
+  const cached = drawCache.get(key);
+  if (cached) return cached.then(({ draw }) => ({ draw, cached: true }));
+  if (drawCache.size > 600) drawCache.clear();
+  const effort = DRAW_EFFORT === 'none' ? '' : DRAW_EFFORT;
+  const job = drawOnce(text, effort, system, max)
+    .catch((e) => (e.status === 400 && effort ? drawOnce(text, '', system, max) : Promise.reject(e)));
+  job.catch(() => { if (drawCache.get(key) === job) drawCache.delete(key); });
+  drawCache.set(key, job);
+  return job;
 }
 
 /**
@@ -429,16 +502,7 @@ function drawScene({ show, about, base, baseShows, ref = [], refShows = '' }) {
   if (base.length) { msg.current = base; msg.currentShows = baseShows || ''; }
   else if (ref.length) { msg.reference = ref; msg.referenceShows = refShows; }
   const text = JSON.stringify(msg);
-  const key = `scene:${text}`;
-  if (!drawCache.has(key)) {
-    if (drawCache.size > 600) drawCache.clear();
-    const effort = DRAW_EFFORT === 'none' ? '' : DRAW_EFFORT;
-    const job = drawOnce(text, effort, SCENE_SYSTEM, 22)
-      .catch((e) => (e.status === 400 && effort ? drawOnce(text, '', SCENE_SYSTEM, 22) : Promise.reject(e)));
-    job.catch(() => drawCache.delete(key));
-    drawCache.set(key, job);
-  }
-  return drawCache.get(key);
+  return drawCached(`scene:${text}`, text, SCENE_SYSTEM, 22);
 }
 
 // Segunda leitura, em segundo plano. O modelo rápido desenha a cada punhado de palavras e
@@ -503,24 +567,55 @@ RECORD THE TOPIC OF THE CONVERSATION
 - If the conversation itself is substantively about languages or audio, record the actual facts stated about that subject. A technical finding about an audio codec or a decision about language classes is valid topic content.
 - If all of "new" is session logistics or commentary on this capture, return {"discardNew":true,"ops":[],"read":[]}. Leave titles and illustrations alone. Do not mark an unfinished substantive idea as discarded. In review, remove an existing note only when it clearly describes the mechanics of this recording, and do not use it as evidence for another note.`;
 
+const CONTINUITY_RULES = `
+
+KEEP FACTS WHEN THE NEXT CHUNK ARRIVES
+- The board is cumulative. A new example, qualification or summary does not supersede an earlier assertion. Keep the earlier actor, action, negation, quantity and unit, and status (proposal, decision or rejection).
+- Store a critical claim as its own short detail/item with "fact":true. For example, keep "piloto não foi aprovado" as a complete claim when a new test is announced. Use the detail's own ID for subsequent corrections. In a storyboard, keep the claim in the beat's text and use "fact":true on that beat.
+- Add a new detail for each clearly stated example, even when updating a scene's label or picture in the same response. Use the previous text to finish an example split across chunks. Skip restatements and unfinished clauses.
+- When "continuation" is present, it is the literal end of the preceding cut. Join its unfinished clause with "new" before deciding what is newly established. For example, "...começar um novo" plus "projeto" completes "começar um novo projeto". Use "continuation" as context for this seam and add only the newly completed fact.
+- Use "fix":true on the exact item or beat when the speaker corrects its assertion or when correcting a clear transcription error. Use "mark":"strike" for an option the speaker rules out. Use "remove" with "fix":true only for a clearly mistaken entry, never to make room for new details.`;
+
+const EVIDENCE_RULES = `
+
+CONFIRMED SPEECH
+- When confirmedSegments are present, place "sources":["segment-id"] on new facts, corrections and links, including individual details, items and beats. Cite only IDs in confirmedSegments whose words support that particular operation.
+- Use an explicit "rel":"cause" only for a spoken cause and effect. The arrow starts with the cause and points to its effect. If the speaker corrects a previous causal link, use "fix":true on the corrected link.`;
+
+const COMPOSITION_RULES = `
+
+VISUAL COMPOSITION
+- For a spoken sequence of steps, set "ordered":true on a scene or use kind "steps" on a section. Keep one short item for each action and follow the speaker's order.
+- For a spoken contrast between two options, use kind "versus" in an organized section with exactly two items. In free layout, use a "versus" link between the named ideas. Keep each actor or option attached to its tradeoff.
+- For a spoken percentage that represents part of a whole, use icon "pie" and the exact percent in "value". For other metrics, use the exact number and its unit together. Keep the denominator, period or comparison base if stated.`;
+
+function includeEvidence(input, payload) {
+  const segments = tailSegments(Array.isArray(input.segments) ? input.segments.slice(-60) : []);
+  if (!segments.length) return '';
+  payload.confirmedSegments = segments.map(({ id, text }) => ({ id, text }));
+  return EVIDENCE_RULES;
+}
+
 function systemFor(input) {
-  if (input.story) return STORY_SYSTEM + HEARD + langRule(input);
+  if (input.story) return STORY_SYSTEM + HEARD + langRule(input) + CONTINUITY_RULES;
   const modelo = MODELOS[input.page];
   return (modelo
     ? `${PAGE_SYSTEM}\n\nSTYLE OF THIS PAGE\n${modelo.prefere}`
-    : SYSTEM + (input.illustrate ? PIC_RULES : '') + (input.wordy ? NOTES_RULES : '')) + HEARD + langRule(input);
+    : SYSTEM + (input.illustrate ? PIC_RULES : FIGURE_RULES) + (input.wordy ? NOTES_RULES : ''))
+    + HEARD + langRule(input) + CONTINUITY_RULES + (VISUAL_COMPOSITIONS ? COMPOSITION_RULES : '');
 }
 
 const vocabOf = (input) => String(input.vocab || '').replace(/\s+/g, ' ').trim().slice(0, 400);
 
 async function review(input) {
   const page = Boolean(MODELOS[input.page]);
-  const system = systemFor(input) + REVIEW_RULES(page ? 'section' : 'scene', page ? 'item' : 'detail') + REVIEW_HEARD + DISCUSSION_RULES;
   const payload = {
     [page ? 'page' : 'board']: input.board || {},
     transcript: discussionContent(input.transcript).slice(-2400),
   };
   if (!payload.transcript) return { read: [], ops: [] };
+  const system = systemFor(input) + REVIEW_RULES(page ? 'section' : 'scene', page ? 'item' : 'detail')
+    + REVIEW_HEARD + DISCUSSION_RULES + includeEvidence(input, payload);
   if (vocabOf(input)) payload.vocabulary = vocabOf(input);
   const effort = REVIEW_EFFORT === 'none' ? '' : REVIEW_EFFORT;
   const t0 = Date.now();
@@ -531,7 +626,6 @@ async function review(input) {
 
 async function sketch(input) {
   const modelo = MODELOS[input.page];
-  const system = (input.multilingual === true ? LANG_RULE + '\n\n' : '') + systemFor(input) + DISCUSSION_RULES;
   const payload = {
     [input.story ? 'story' : modelo ? 'page' : 'board']: input.board || { title: '', scenes: [], links: [] },
     previous: discussionContent(input.previous).slice(-900),
@@ -539,29 +633,39 @@ async function sketch(input) {
     newEndsSentence: input.ends !== false,
   };
   if (!payload.new) return { discardNew: true, read: [], ops: [] };
+  const system = (input.multilingual === true ? LANG_RULE + '\n\n' : '') + systemFor(input) + DISCUSSION_RULES
+    + includeEvidence(input, payload);
+  const continuation = discussionContent(input.continuation).slice(-180);
+  if (continuation) payload.continuation = continuation;
   if (Number(input.waited) > 0) payload.waited = Math.min(9, Number(input.waited));
   if (vocabOf(input)) payload.vocabulary = vocabOf(input);
   let lastError;
-  const models = input.multilingual === true ? [...new Set([MULTILINGUAL_SKETCH_MODEL, ...MODELS])] : MODELS;
-  for (const model of models) {
+  const attempts = [];
+  const models = input.multilingual === true ? MULTILINGUAL_MODELS : SKETCH_MODELS;
+  for (const { model, effort, serviceTier, api = 'chat' } of models) {
     const t0 = Date.now();
     try {
-      const effort = model === MULTILINGUAL_SKETCH_MODEL && input.multilingual === true ? 'low' : undefined;
-      const out = await askModel(model, payload, system, { effort });
+      const out = await askModel(model, payload, system, { effort, serviceTier, api, regional: regionalSketch });
       // Um quadro da história é, por dentro, uma cena: a frase vira o nome dela.
       if (input.story) {
         out.read = [];
         out.ops = out.ops.map((o) => (o?.op === 'beat'
-          ? { op: 'scene', id: o.id, label: o.text, key: o.key, pic: o.pic, link: o.link, icon: o.icon }
+          ? { op: 'scene', id: o.id, label: o.text, key: o.key, pic: o.pic, link: o.link, icon: o.icon,
+            fact: o.fact, fix: o.fix, sources: o.sources }
           : o?.op === 'remove' ? o : null)).filter(Boolean);
       }
-      return { ...out, model, ms: Date.now() - t0 };
+      const attempt = { model, region: SKETCH_REGION, api, reasoningEffort: effort || null,
+        serviceTier: out.serviceTier, ms: Date.now() - t0, status: 'ok', usage: out.usage };
+      attempts.push(attempt);
+      return { ...out, model, region: SKETCH_REGION, api, reasoningEffort: attempt.reasoningEffort, ms: attempt.ms, attempts };
     } catch (e) {
       lastError = e;
+      attempts.push({ model, region: SKETCH_REGION, api, reasoningEffort: effort || null,
+        ms: Date.now() - t0, status: e.status || e.name, usage: e.usage });
       console.warn(`[sketch] ${model} falhou: ${String(e.message || e).slice(0, 160)}`);
     }
   }
-  throw lastError || new Error('nenhum modelo configurado');
+  throw Object.assign(lastError || new Error('nenhum modelo configurado'), { attempts });
 }
 
 const MIME = {
@@ -608,7 +712,15 @@ async function handle(req, res, secure) {
     if (await guard(req, res, url, readBody, secure)) return;
 
     if (url.pathname === '/api/config') {
-      return send(res, 200, { llm: Boolean(apiKey()), model: MODELS[0] || null, drawModel: DRAW_MODEL, review: REVIEW_MODEL !== 'none', multilingual: Boolean(apiKey()) && SPEECH_MODEL !== 'none' });
+      const llm = Boolean(apiKey());
+      const multilingual = llm && SPEECH_MODEL !== 'none';
+      const sketchModels = multilingual ? MULTILINGUAL_MODELS : SKETCH_MODELS;
+      return send(res, 200, {
+        llm, model: sketchModels[0]?.model || null, drawModel: DRAW_MODEL,
+        review: REVIEW_MODEL !== 'none', multilingual, sketchModels, sketchRegion: SKETCH_REGION,
+        capture: { chunkMs: CAPTURE_MS, stream: Boolean(regionalTranscribe && TRANSCRIBE_STREAM) },
+        ...(regionalTranscribe ? { transcription: { model: GPT_TRANSCRIBE, region: TRANSCRIBE_REGION } } : {}),
+      });
     }
 
     if (url.pathname === '/api/transcribe' && req.method === 'POST') {
@@ -620,23 +732,51 @@ async function handle(req, res, secure) {
       if (!audio.subarray(44).some((byte) => byte !== 0)) return send(res, 200, { text: '' });
       const abort = new AbortController();
       res.once('close', () => abort.abort());
+      const stream = regionalTranscribe && TRANSCRIBE_STREAM && req.headers.accept?.includes('text/event-stream');
+      const emit = (event) => {
+        if (abort.signal.aborted) return;
+        if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store' });
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      };
       const duration = (audio.length - 44) / 32000;
       const flash = 'google.gemini-2.5-flash';
       const lite = 'google.gemini-2.5-flash-lite';
-      const preferred = SPEECH_MODEL || (duration <= 3.5 ? flash : lite);
-      const models = [preferred, preferred === flash ? lite : flash];
+      const gemini = duration <= 3.5 ? flash : lite;
+      const preferred = SPEECH_MODEL || gemini;
+      const fallback = regionalTranscribe ? gemini : preferred === flash ? lite : flash;
+      const models = [preferred, fallback];
+      const attempts = [];
       for (const [attempt, model] of models.entries()) {
+        const useRegional = model === GPT_TRANSCRIBE;
+        const region = useRegional ? TRANSCRIBE_REGION : REGION;
+        const t0 = Date.now();
         try {
-          const text = await transcribe(audio, model, AbortSignal.any([abort.signal, AbortSignal.timeout(9000)]));
+          const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(9000)]);
+          let text, usage;
+          if (useRegional) text = await regionalTranscribe(audio, signal, {
+            onDelta: stream ? (delta) => emit({ type: 'delta', delta }) : undefined,
+            onUsage: (value) => { usage = value; },
+          });
+          else ({ text, usage } = await transcribe(audio, model, signal));
           if (abort.signal.aborted) return;
-          return send(res, 200, { text, recovered: attempt > 0 });
+          attempts.push({ model, region, ms: Date.now() - t0, status: 'ok' });
+          const result = { text, model, region, attempts, recovered: attempt > 0, usage };
+          if (!stream) return send(res, 200, result);
+          emit({ type: 'final', ...result });
+          return res.end();
         } catch (e) {
           if (abort.signal.aborted) return;
+          attempts.push({ model, region, ms: Date.now() - t0, status: e.status || e.name });
+          if (res.headersSent) emit({ type: 'reset' });
           console.warn(`[transcribe] tentativa ${attempt + 1}, ${model}: ${e.message}`);
-          if (e.status === 401 || e.status === 403) break;
+          if (!useRegional && (e.status === 401 || e.status === 403)) break;
         }
       }
-      return send(res, 502, { error: 'falha na transcrição do áudio' });
+      if (res.headersSent) {
+        emit({ type: 'error', error: 'falha na transcrição do áudio', attempts });
+        return res.end();
+      }
+      return send(res, 502, { error: 'falha na transcrição do áudio', attempts });
     }
 
     if (url.pathname === '/api/draw' && req.method === 'POST') {
@@ -652,10 +792,11 @@ async function handle(req, res, secure) {
             ? body.base.filter((d) => typeof d === 'string' && d.length <= 2400).slice(0, 22) : [];
           const ref = Array.isArray(body.ref)
             ? body.ref.filter((d) => typeof d === 'string' && d.length <= 2400).slice(0, 22) : [];
-          const draw = await drawScene({ show: thing, about: line(body.about, 80), base, baseShows: line(body.baseShows, 200), ref, refShows: line(body.refShows, 200) });
-          return send(res, 200, { draw, ms: Date.now() - t0 });
+          const result = await drawScene({ show: thing, about: line(body.about, 80), base, baseShows: line(body.baseShows, 200), ref, refShows: line(body.refShows, 200) });
+          return send(res, 200, { ...result, ms: Date.now() - t0 });
         }
-        return send(res, 200, { draw: await drawThing(thing), ms: Date.now() - t0 });
+        const result = await drawCached(thing.toLowerCase(), thing);
+        return send(res, 200, { ...result, ms: Date.now() - t0 });
       } catch (e) {
         console.warn(`[draw] ${DRAW_MODEL} falhou: ${String(e.message || e).slice(0, 160)}`);
         return send(res, 502, { error: String(e.message || e).slice(0, 300) });
@@ -679,7 +820,7 @@ async function handle(req, res, secure) {
       try {
         return send(res, 200, await sketch(input));
       } catch (e) {
-        return send(res, 502, { error: String(e.message || e).slice(0, 300) });
+        return send(res, 502, { error: String(e.message || e).slice(0, 300), attempts: e.attempts });
       }
     }
 

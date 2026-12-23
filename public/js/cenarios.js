@@ -36,8 +36,8 @@ export const CENARIOS = {
     ],
     checks: [
       ['preço alto riscado como causa', (v) => v.marca(/pre[çc]o/, 'strike') || !v.tem(/pre[çc]o/)],
-      ['sistema de estoque ligado ao atraso', (v) => v.liga(/sistema|estoque/, /entrega|atras/)],
-      ['atraso ligado a reclamações ou vendas', (v) => v.liga(/entrega|atras/, /reclama|vendas/)],
+      ['estoque aponta para o atraso da entrega', (v) => v.causa(/sistema|estoque/, /entrega|atras/)],
+      ['atraso aponta para reclamações ou queda nas vendas', (v) => v.causa(/entrega|atras/, /reclama|vendas/)],
       ['causa real é a ideia central', (v) => v.central(/sistema|estoque/)],
       ['30% aparece', (v) => v.tem(/30|trinta/)],
     ],
@@ -124,6 +124,8 @@ export function vista(board) {
     marca: (re, mark) => hit(re).some((e) => e.mark === mark),
     corrigido: (re) => hit(re).some((e) => e.was),
     liga: (a, b) => m.links.some((l) => (i(a).test(around(l.from)) && i(b).test(around(l.to))) || (i(b).test(around(l.from)) && i(a).test(around(l.to)))),
+    causa: (a, b) => m.links.some((l) => (l.rel === 'cause' || l.rel === 'to')
+      && i(a).test(by.get(l.from)?.texto || '') && i(b).test(by.get(l.to)?.texto || '')),
     /** A ideia aparece onde a folha põe o que é central: título, ilustração, conclusão, frase ou estrela. */
     central: (re) => i(re).test(m.title || '') || i(re).test(m.footer || '')
       || els.some((e) => i(re).test(e.texto) && (e.tipo === 'hero' || e.tipo === 'quote' || e.mark === 'star')),

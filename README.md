@@ -20,7 +20,7 @@ The preview above is sped up 10 times. The full recording is in [docs/demo.mp4](
 
 ## Requirements
 
-- Node.js 20 or newer. There are no dependencies to install.
+- Node.js 20 or newer. Run `npm install` to install the OCI signing dependencies.
 - Chrome or Edge.
 - An OCI account with access to OCI Generative AI and a Generative AI API key (see below).
 
@@ -31,6 +31,7 @@ Without an API key the app still runs in a limited local mode: it listens in one
 ```bash
 git clone https://github.com/hsfukuda/ai-sketch-note.git
 cd ai-sketch-note
+npm install
 export OCI_GENAI_API_KEY="<your Generative AI API key secret>"
 node server.mjs
 ```
@@ -75,6 +76,8 @@ Details: [API Keys](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api
 
 ### 4. Give the key to the app
 
+With Node.js 20.12 or newer, the server reads the Git-ignored `.env` beside `server.mjs`. Values set in the process environment take precedence.
+
 Never put the key in the code or commit it. Use one of these:
 
 - **Environment variable:** `export OCI_GENAI_API_KEY="<secret>"` before `node server.mjs`.
@@ -90,14 +93,25 @@ Type the word `chave` in that command, not the key itself: the script asks for t
 
 ### 5. Choose the models
 
-The app sends requests to `https://inference.generativeai.<region>.oci.oraclecloud.com/20231130/actions/v1/chat/completions` with `Authorization: Bearer <secret>`. Model IDs are written as `<provider>.<model>`.
+By default, sketch requests use `https://inference.generativeai.<region>.oci.oraclecloud.com/20231130/actions/v1/chat/completions` with `Authorization: Bearer <secret>`. GPT-Transcribe and sketch requests configured with `OCI_SKETCH_REGION` use the regional `/openai/v1` endpoints with OCI IAM signing. Model IDs are written as `<provider>.<model>`.
 
 | Variable | Default | Used for |
 | --- | --- | --- |
 | `OCI_GENAI_REGION` | `us-chicago-1` | region of the endpoint |
 | `SKETCH_MODEL` | `openai.gpt-4.1,xai.grok-4.20-0309-non-reasoning` | live drawing; models are tried in this order |
 | `SKETCH_SPEECH_MODEL` | `google.gemini-2.5-flash` or `google.gemini-2.5-flash-lite`, by length of the audio piece | audio transcription; `none` switches to single-language capture in the browser |
+| `OCI_TRANSCRIBE_REGION` | `sa-vinhedo-1` | region used when `SKETCH_SPEECH_MODEL=openai.gpt-transcribe` |
+| `OCI_TRANSCRIBE_COMPARTMENT_ID` | provided by the operator | compartment authorized for the GPT-Transcribe request |
+| `OCI_TRANSCRIBE_PROFILE` / `OCI_TRANSCRIBE_CONFIG_FILE` | `DEFAULT` / `~/.oci/config` | OCI IAM API-signing-key profile for GPT-Transcribe |
+| `OCI_SKETCH_REGION` | the configured OCI base URL | optionally send sketch requests through the same IAM configuration to another OCI region |
 | `SKETCH_MULTILINGUAL_MODEL` | `openai.gpt-6.2-sol` | notes when the capture is multilingual |
+| `SKETCH_MULTILINGUAL_API` | `chat` | `chat` or `responses` for the primary multilingual sketch model |
+| `SKETCH_RESPONSES_URL` | `<SKETCH_LLM_BASE_URL>/responses` | optional OCI Responses endpoint for API-key authentication |
+| `SKETCH_MULTILINGUAL_EFFORT` | `low` for GPT-6.2 Sol | explicit reasoning effort for the primary multilingual sketch model, such as `none`, `low`, `medium`, or `high` for GPT-6 Luna |
+| `SKETCH_MULTILINGUAL_SERVICE_TIER` | endpoint default | optionally request `fast` for the primary multilingual sketch model and inspect the tier served in diagnostics |
+| `SKETCH_AUDIO_CHUNK_MS` | `5800` | maximum duration of an audio chunk, from 1000 to 5800 ms |
+| `SKETCH_TRANSCRIBE_STREAM` | `0` | set to `1` for partial captions from streamed GPT-Transcribe chunk responses |
+| `SKETCH_VISUAL_COMPOSITIONS` | `0` | set to `1` to request visual treatments for steps, comparisons, and metrics |
 | `DRAW_MODEL` | `openai.gpt-6.2-sol` | figures drawn from scratch and the illustrated scene style |
 | `REVIEW_MODEL` | same as `DRAW_MODEL` | background review of how the ideas relate; `none` turns it off |
 | `DRAW_EFFORT` / `REVIEW_EFFORT` | `low` | reasoning effort of those models |
@@ -111,11 +125,33 @@ export SKETCH_MODEL="xai.grok-4.20-0309-non-reasoning"
 
 How to choose:
 
-- **Live drawing** needs a model that answers in about one second and returns JSON. Reasoning models are slower and make the drawing lag behind the speech.
+- **Live drawing** needs complete JSON operations quickly. Compare the time to the first visible stroke and the facts preserved with the same audio and review settings.
 - **Transcription** needs a model that accepts audio input.
 - **Figures and review** need a reasoning model. Fast models return unrecognizable drawings.
 
 Oracle recommends API keys for testing and early development, and IAM-based authentication for production. See [OCI OpenAI-Compatible Endpoints](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm).
+
+### Terra validation profile
+
+Add the settings below to `.env` alongside the OCI API key and the IAM signing profile and compartment for GPT-Transcribe.
+
+```dotenv
+OCI_GENAI_REGION=us-chicago-1
+SKETCH_MULTILINGUAL_MODEL=openai.gpt-6.1-terra
+SKETCH_MULTILINGUAL_API=responses
+SKETCH_MULTILINGUAL_EFFORT=low
+SKETCH_MULTILINGUAL_SERVICE_TIER=fast
+SKETCH_SPEECH_MODEL=openai.gpt-transcribe
+OCI_TRANSCRIBE_REGION=sa-vinhedo-1
+SKETCH_TRANSCRIBE_STREAM=1
+SKETCH_AUDIO_CHUNK_MS=5800
+REVIEW_MODEL=openai.gpt-6.2-sol
+REVIEW_EFFORT=low
+```
+
+Terra uses Responses for the initial drawing. The reviewer and fallback models use Chat Completions. Partial transcripts update the caption. Confirmed segments feed the drawing and can be cited by facts and directed links. Diagnostics show p95 latency, API-reported `usage.total_tokens`, transcription seconds, and session-cost estimates based on public reference rates. Input, cache, and output are priced separately.
+
+Run `npm test` for the API, capture, continuity, and local-mode regressions. To benchmark local WAV recordings, use the [session replay server](scripts/serve-session-replays.mjs) and the [Playwright replay script](scripts/measure-session-replays.cjs).
 
 ## Deploying
 
@@ -133,19 +169,20 @@ The step-by-step guide is in the [Portuguese documentation](docs/README.pt-BR.md
 
 ## How it works
 
-1. `public/js/audio-capture.js` cuts the microphone audio at pauses, in pieces of up to 5.8 seconds.
-2. The server transcribes each piece (`POST /api/transcribe`) and returns the text in the order it was captured.
+1. `public/js/audio-capture.js` cuts the microphone audio at pauses, with a configurable maximum of 5.8 seconds by default.
+2. The server transcribes each piece (`POST /api/transcribe`). The browser delivers confirmed text in capture order and can show a partial caption while GPT-Transcribe works.
 3. `public/js/app.js` sends the new sentence and the current sheet to `POST /api/sketch`. The fast model answers with drawing operations: add a scene, add a detail, update, link, remove.
 4. `public/js/board.js` lays out the sheet and animates the strokes in SVG.
 5. In the background, the reasoning model draws custom figures (`POST /api/draw`) and reviews the relations between ideas (`POST /api/review`).
 
-The server is a single Node.js file with no dependencies, and the front end is plain JavaScript and SVG.
+The server runs on Node.js, and the front end is plain JavaScript and SVG.
 
 ## Privacy
 
 - In multilingual capture, audio pieces go from the browser to the app server and then to OCI Generative AI in the configured region. The app handles them in memory and does not store them.
 - The transcribed text and the description of each drawing are sent to the models.
-- The drawing is kept in the browser's local storage so that it survives a page reload.
+- The drawing and the confirmed excerpts attached to its notes are kept in browser local storage. Clearing the drawing removes the saved board and its excerpts.
+- When the microphone is active, clearing the drawing keeps capture running and discards audio and pending transcriptions from the previous board.
 - The diagnostics report contains only numbers unless you choose to include the text when downloading it.
 
 ## More documentation
